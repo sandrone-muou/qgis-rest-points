@@ -453,9 +453,13 @@ class RestPointDistancePlugin:
         })))
         QgsProject.instance().addMapLayer(saved_segment)
         QgsProject.instance().addMapLayer(saved_points)
-        self.status_label.setText('已保存并加载成果：{}'.format(path))
+        point_count = len(self.placed_points)
+        segment_count = point_count - 1
+        self.reset_placement()
+        self.distance_label.setText('成果已保存，临时标记已清除')
+        self.status_label.setText('已保存并加载成果：{}。可直接开始新一轮布点。'.format(path))
         QMessageBox.information(self.dock, '保存完成', '共保存 {} 个休息点、{} 段路线片段\n相邻点位距离合计 {:.2f} {}。'.format(
-            len(self.placed_points), len(self.placed_points) - 1, distance, self.distance_unit_name,
+            point_count, segment_count, distance, self.distance_unit_name,
         ))
 
     def _create_output_layers(self):
