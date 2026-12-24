@@ -7,6 +7,8 @@ from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox
 from qgis.core import Qgis, QgsCsException, QgsFeatureRequest, QgsProject, QgsVectorLayer, QgsWkbTypes
 
 from .canvas import Overlays, PlacementTool
+from .drawing import export_sheets
+from .language import set_language, text
 from .panel import Panel
 from .route import Route, distance_unit, polyline, save_package
 
@@ -23,6 +25,7 @@ class RestPointDistancePlugin(QObject):
         self.future = []
         self.moving = None
         self.folder = None
+        self.last_saved = None
         self.previous = None
         self.layers = {}
         self.connections = []
@@ -33,13 +36,14 @@ class RestPointDistancePlugin(QObject):
     def initGui(self):
         window = self.iface.mainWindow()
         icon = QIcon(str(Path(__file__).with_name('route.svg')))
-        self.action = QAction(icon, '休息点沿线测距', window)
+        self.action = QAction(icon, text('Rest Points', '休息点沿线测距'), window)
         self.action.triggered.connect(self.open_dock)
         self.iface.addToolBarIcon(self.action)
-        self.iface.addPluginToMenu(self.action.text(), self.action)
+        self.iface.addPluginToMenu('Rest Points', self.action)
         self.panel = panel = Panel(window)
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, panel)
         panel.hide()
+        panel.language.currentIndexChanged.connect(self.change_language)
         self.tool = PlacementTool(self)
         self.overlay = Overlays(self.canvas)
         self.canvas.viewport().installEventFilter(self)
@@ -53,6 +57,7 @@ class RestPointDistancePlugin(QObject):
         panel.move_point.clicked.connect(self.move_selected)
         panel.remove.clicked.connect(self.delete_selected)
         panel.save.clicked.connect(self.save)
+        panel.export.clicked.connect(self.export)
         panel.table.itemSelectionChanged.connect(self.selection_changed)
         panel.table.cellDoubleClicked.connect(self.center)
         panel.visibilityChanged.connect(self.visibility)
@@ -79,8 +84,20 @@ class RestPointDistancePlugin(QObject):
         self.iface.removeDockWidget(self.panel)
         self.panel.deleteLater()
         self.iface.removeToolBarIcon(self.action)
-        self.iface.removePluginMenu(self.action.text(), self.action)
+        self.iface.removePluginMenu('Rest Points', self.action)
         self.action.deleteLater()
+
+    def change_language(self):
+        selected = self.panel.table.currentRow()
+        set_language(self.panel.language.currentData())
+        self.panel.translate()
+        self.action.setText(self.panel.windowTitle())
+        if self.points:
+            self.update_panel()
+            if selected >= 0:
+                self.panel.table.selectRow(selected)
+        else:
+            self.list_features()
 
     def open_dock(self):
         self.panel.show()
@@ -128,6 +145,7 @@ class RestPointDistancePlugin(QObject):
 
     def new_project(self):
         self.pause()
+        self.last_saved = None
         self.route = None
         self.reset()
         self.schedule()
@@ -138,7 +156,7 @@ class RestPointDistancePlugin(QObject):
             self.redraw()
             if self.stale():
                 self.pause()
-                self.panel.hint.setText('原路线已变化。本轮沿用原线，保存或清空后刷新。')
+                self.panel.hint.setText(text('Route changed. Save or clear this draft to refresh.', '原路线已变化。本轮沿用原线，保存或清空后刷新。'))
             return
         choices = self.panel.routes
         before = choices.currentData()
@@ -186,7 +204,7 @@ class RestPointDistancePlugin(QObject):
                 length = line.length()
                 if length <= 0 or QgsWkbTypes.isCurvedType(line.wkbType()):
                     continue
-                title = str(feature[name]) if name and feature[name] else '路线'
+                title = str(feature[name]) if name and feature[name] else text('Route', '路线')
                 features.addItem(f'{title}  ·  #{feature.id()}  ·  {length:.2f} {unit}', str(feature.id()))
             index = -1
             if self.route and self.route.key[0] == layer.id():
@@ -221,7 +239,7 @@ class RestPointDistancePlugin(QObject):
             try:
                 extent = self.route.transform(self.canvas).transformBoundingBox(extent)
             except QgsCsException:
-                self.panel.hint.setText('无法定位，请检查项目和路线坐标系。')
+                self.panel.hint.setText(text('Check the project and route CRS.', '无法定位，请检查项目和路线坐标系。'))
                 return
             self.canvas.setExtent(extent)
             self.canvas.refresh()
@@ -230,7 +248,7 @@ class RestPointDistancePlugin(QObject):
         try:
             self.canvas.setCenter(self.route.transform(self.canvas).transform(self.route.point(self.points[row])))
         except QgsCsException:
-            self.panel.hint.setText('无法定位，请检查项目和路线坐标系。')
+            self.panel.hint.setText(text('Check the project and route CRS.', '无法定位，请检查项目和路线坐标系。'))
             return
         self.canvas.refresh()
 
@@ -240,7 +258,7 @@ class RestPointDistancePlugin(QObject):
         elif self.route:
             if not self.points and self.stale():
                 self.list_layers()
-                self.panel.hint.setText('路线发生变化，请确认当前路线后重新开始。')
+                self.panel.hint.setText(text('Route changed. Confirm the route and restart.', '路线发生变化，请确认当前路线后重新开始。'))
                 return
             self.previous = self.canvas.mapTool()
             self.canvas.setMapTool(self.tool)
@@ -279,18 +297,20 @@ class RestPointDistancePlugin(QObject):
                 self.overlay.draw(self.route, self.points, self.panel.table.currentRow())
             except QgsCsException:
                 self.overlay.draw(None, (), -1)
-                self.panel.hint.setText('坐标转换失败，请检查项目和路线坐标系。')
+                self.panel.hint.setText(text('Check the project and route CRS.', '坐标转换失败，请检查项目和路线坐标系。'))
 
     def update_panel(self):
         panel = self.panel
         panel.table.blockSignals(True)
-        panel.show_points(self.points, self.route.unit if self.route else '米')
+        panel.show_points(self.points, self.route.unit if self.route else text('m', '米'))
         panel.table.blockSignals(False)
         panel.routes.setEnabled(not self.points)
         panel.features.setEnabled(not self.points)
         panel.toggle.setEnabled(bool(self.route))
         panel.zoom.setEnabled(bool(self.route))
         panel.save.setEnabled(len(self.points) >= 2)
+        panel.export.setEnabled(bool(self.points or self.last_saved))
+        panel.export.setText(text('Export last', '导出上轮图纸') if not self.points and self.last_saved else text('Export sheet', '导出图纸'))
         panel.undo.setEnabled(bool(self.history))
         panel.redo.setEnabled(bool(self.future))
         panel.clear.setEnabled(bool(self.points))
@@ -301,34 +321,35 @@ class RestPointDistancePlugin(QObject):
         self.overlay.hide_preview()
         panel = self.panel
         count = len(self.points)
-        panel.toggle.setText('暂停布点' if self.active else ('继续布点' if count else '开始布点'))
+        idle = text('Resume', '继续布点') if count else text('Start placing points', '开始布点')
+        panel.toggle.setText(text('Pause', '暂停布点') if self.active else idle)
         if self.route and count >= 2:
-            panel.caption.setText(f'第 {count - 1} 点 → 第 {count} 点')
+            panel.caption.setText(text(f'Point {count - 1} → {count}', f'第 {count - 1} 点 → 第 {count} 点'))
             panel.value.setText(f'{abs(self.points[-1] - self.points[-2]):.2f} {self.route.unit}')
         else:
-            panel.caption.setText('距上一点' if count else '路线全长')
+            panel.caption.setText(text('Previous gap', '距上一点') if count else text('Route length', '路线全长'))
             panel.value.setText(f'{self.route.line.length():.2f} {self.route.unit}' if self.route and not count else '—')
         if not self.route:
             if not panel.routes.count():
-                hint = '请先加载路线图层。'
+                hint = text('Load a route layer to start.', '请先加载路线图层。')
             elif panel.routes.currentIndex() < 0:
-                hint = '请选择要布点的路线图层。'
+                hint = text('Choose a route layer.', '请选择要布点的路线图层。')
             elif panel.features.count():
-                hint = '图层包含多条路线，请从下拉列表中选择。'
+                hint = text('Choose a route from the list.', '图层包含多条路线，请从下拉列表中选择。')
             else:
-                hint = '请选择有效的连续折线，检查图层坐标系。'
+                hint = text('Choose a continuous line with a valid CRS.', '请选择有效的连续折线，检查图层坐标系。')
         elif self.active:
             hint = self.placement_hint()
         elif count:
-            hint = '已暂停。可编辑点位，或点击“继续布点”。'
+            hint = text('Paused. Edit points or click Resume.', '已暂停。可编辑点位，或点击“继续布点”。')
         else:
-            hint = '点击“开始布点”，然后在路线上单击。'
+            hint = text('Click Start, then click on the route.', '点击“开始布点”，然后在路线上单击。')
         panel.hint.setText(hint)
 
     def placement_hint(self):
         if self.moving is not None:
-            return f'单击新位置移动第 {self.moving + 1} 点，右键取消。'
-        return f'左键放置第 {len(self.points) + 1} 点 · 右键暂停'
+            return text(f'Move point {self.moving + 1} · Right-click to cancel', f'单击新位置移动第 {self.moving + 1} 点，右键取消。')
+        return text(f'Place point {len(self.points) + 1} · Right-click to pause', f'左键放置第 {len(self.points) + 1} 点 · 右键暂停')
 
     def snap(self, position):
         try:
@@ -350,21 +371,21 @@ class RestPointDistancePlugin(QObject):
             neighbors.append(self.points[index + 1])
         distances = [f'{abs(measure - other):.2f} {self.route.unit}' for other in neighbors]
         if distances:
-            self.panel.caption.setText('距上一点' if index else '距下一点')
+            self.panel.caption.setText(text('From previous point', '距上一点') if index else text('To next point', '距下一点'))
             self.panel.value.setText(distances[0])
-            text = '  /  '.join(distances)
+            readout = '  /  '.join(distances)
         else:
-            text = f'里程 {measure:.2f} {self.route.unit}'
-        self.overlay.show_preview(self.route, measure, neighbors, f'#{index + 1}   {text}')
+            readout = text('Chainage', '里程') + f' {measure:.2f} {self.route.unit}'
+        self.overlay.show_preview(self.route, measure, neighbors, f'#{index + 1}   {readout}')
 
     def place(self, position):
         measure = self.snap(position)
         if measure is None:
             self.end_preview()
-            self.panel.hint.setText('请靠近路线，看到橙色吸附点后再单击。')
+            self.panel.hint.setText(text('Click when the orange snap marker appears.', '请靠近路线，看到橙色吸附点后再单击。'))
             return
         if any(abs(measure - other) <= 1e-9 for other in self.points):
-            self.panel.hint.setText('该位置已有休息点，请换一个位置。')
+            self.panel.hint.setText(text('Point already placed here. Choose another spot.', '该位置已有休息点，请换一个位置。'))
             return
         points = list(self.points)
         index = self.moving
@@ -401,7 +422,7 @@ class RestPointDistancePlugin(QObject):
         if self.stale():
             self.list_layers()
             return
-        self.panel.hint.setText('本轮已清空，可点击“撤销”恢复。')
+        self.panel.hint.setText(text('Cleared. Click Undo to restore.', '本轮已清空，可点击“撤销”恢复。'))
 
     def undo(self):
         if self.history:
@@ -426,17 +447,52 @@ class RestPointDistancePlugin(QObject):
         self.future.clear()
         self.update_panel()
 
-    def save(self):
-        self.end_preview()
+    def suggested_path(self, route, suffix, extension):
         folder = self.folder or Path(self.project.homePath() or Path.home())
-        name = ''.join(char if char not in '<>:"/\\|?*' else '_' for char in self.route.name)
-        path = folder / f'{name}_休息点.gpkg'
+        name = ''.join(char if char not in '<>:"/\\|?*' else '_' for char in route.name)
+        path = folder / f'{name}_{suffix}.{extension}'
         number = 2
         while path.exists():
-            path = folder / f'{name}_休息点_{number}.gpkg'
+            path = folder / f'{name}_{suffix}_{number}.{extension}'
             number += 1
+        return path
+
+    def export(self):
+        self.end_preview()
+        route, points = (self.route, self.points) if self.points else self.last_saved
+        default = self.suggested_path(route, text('RestPoints', '休息点布置图'), 'pdf')
+        filename, selected = QFileDialog.getSaveFileName(
+            self.panel, text('Export A3 sheet', '导出 A3 横版图纸') + f' · {route.name} · {len(points)}', str(default),
+            'PDF (*.pdf);;PNG (*.png)', options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        extension = '.png' if selected.startswith('PNG') else '.pdf'
+        if path.suffix.lower() not in ('.pdf', '.png'):
+            path = Path(filename + extension)
+        elif path == default and extension == '.png':
+            path = path.with_suffix(extension)
+        self.panel.export.setEnabled(False)
+        self.panel.hint.setText(text('Rendering A3 sheet…', '正在绘制 A3 图纸…'))
+        self.panel.hint.repaint()
+        try:
+            pages = export_sheets(path, self.canvas, route, points)
+        except (OSError, ValueError, RuntimeError, QgsCsException) as error:
+            self.end_preview()
+            QMessageBox.warning(self.panel, text('Export failed', '图纸导出失败'), str(error))
+            return
+        finally:
+            self.panel.export.setEnabled(True)
+        self.folder = path.parent
+        self.panel.hint.setText(text(f'Pages exported: {pages}', f'已导出 {pages} 页') + f' · {path.name}')
+        self.panel.hint.setToolTip(str(path))
+
+    def save(self):
+        self.end_preview()
+        path = self.suggested_path(self.route, text('Stops', '休息点'), 'gpkg')
         filename, _ = QFileDialog.getSaveFileName(
-            self.panel, '另存为新文件', str(path), 'GeoPackage (*.gpkg)',
+            self.panel, text('Save to a new file', '另存为新文件'), str(path), 'GeoPackage (*.gpkg)',
             options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not filename:
@@ -445,12 +501,13 @@ class RestPointDistancePlugin(QObject):
         try:
             save_package(path, self.route, self.points)
         except (ValueError, OSError, RuntimeError) as error:
-            QMessageBox.warning(self.panel, '保存遇到问题，布点已保留', str(error))
+            QMessageBox.warning(self.panel, text('Save failed. Draft retained.', '保存遇到问题，布点已保留'), str(error))
             return
         self.folder = path.parent
         count = len(self.points)
+        self.last_saved = (self.route, self.points)
         self.refresh.stop()
         self.reset()
         self.list_layers()
-        self.panel.hint.setText(f'已保存 {count} 个点、{count - 1} 段。可开始下一轮。')
+        self.panel.hint.setText(text(f'Saved {count} points and {count - 1} segments.', f'已保存 {count} 个点、{count - 1} 段。可开始下一轮。'))
         self.panel.hint.setToolTip(str(path))

@@ -1,5 +1,36 @@
-# 插件维护规则
+# Repository Guidelines
 
-- 每次更新插件版本号时，必须同步更新安装包，并完成针对本次改动的测试。
-- 每次完成一个插件版本更新后，必须创建一次 Git 提交。
-- Git 提交只包含本插件源码、插件元数据、README 和本仓库维护规则，不提交安装包、测试成果或仓库外文件。
+## Project Structure
+
+`__init__.py` exposes `classFactory`. Keep plugin lifecycle, selection, and edit history in `plugin.py`, dock widgets in `panel.py`, and mouse events and map overlays in `canvas.py`. `route.py` handles snapping, distances and GeoPackage export. `drawing.py` renders A3 plans. `route.svg` supplies the toolbar icon. Keep `metadata.txt`, `README.md` and `README.zh-CN.md` consistent.
+
+## Development and Packaging
+
+Run PowerShell from the repository root. Use QGIS 4.x and its bundled Python. Check the local installation with:
+
+```powershell
+$qgisPython = 'D:\G\program\qgis\bin\python-qgis.bat'
+& $qgisPython -c "from qgis.core import Qgis; print(Qgis.QGIS_VERSION)"
+```
+
+Run `python build.py` to build the ZIP beside the repository. Maintain the file list in `build.py`. Keep `QGIS_休息点沿线测距/` as the archive root for upgrades. After testing and committing, push a `vX.Y.Z` tag matching `metadata.txt` to publish through `.github/workflows/release.yml`.
+
+In QGIS, open **Plugins → Manage and Install Plugins → Install from ZIP**, select the archive, and enable **Rest Points**.
+
+## Coding Style
+
+Use four spaces, `PascalCase` classes, `snake_case` functions and variables, and descriptive names. Import Qt through `qgis.PyQt`. Use `language.text(english, chinese)` for interface and drawing text. Preserve GeoPackage layer and field names. No formatter or linter is configured.
+
+## Testing
+
+The repository has no automated suite or coverage threshold. Test the packaged plugin in QGIS. For scripted interaction checks, use `qgis.PyQt.QtTest.QTest` to send events to the canvas viewport so tests exercise the mouse handlers.
+
+- Place four points on a bent route. Check live distances, reverse placement, moving a middle point, undo, and redo.
+- Check English and Chinese labels, direct PDF and PNG exports, and pagination beyond 22 points.
+- Save to a new file. Verify four `rest_points` and three `route_segment` features, cleared overlays, and immediate reuse. Cancel a second save and confirm the draft remains editable.
+
+## Commits and Pull Requests
+
+Use concise imperative subjects such as `Fix multi-point rest placement clicks`. For every version update, rebuild the ZIP, test the changes, and create one Git commit, for example `Release 2.0.0: redesign map placement`. Track only plugin source, assets, metadata, docs, license, release tooling and repository rules. Keep archives, test outputs, and external files outside Git.
+
+Describe the user-visible change, link relevant issues, and report the QGIS version and test results. Include screenshots for interface changes.

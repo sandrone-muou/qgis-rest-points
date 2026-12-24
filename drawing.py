@@ -1,0 +1,198 @@
+import math
+import os
+import tempfile
+from pathlib import Path
+
+from qgis.PyQt.QtCore import QMarginsF, QPointF, QRectF, QSize, Qt
+from qgis.PyQt.QtGui import (
+    QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPdfWriter, QPen, QPolygonF,
+)
+from qgis.core import Qgis, QgsMapRendererSequentialJob, QgsMapSettings
+
+from .language import text
+
+
+DPI = 300
+ROWS = 22
+MAP = QRectF(130, 375, 2850, 2280)
+INK = '#133b3d'
+TEAL = '#08776a'
+MUTED = '#466868'
+CENTER = Qt.AlignmentFlag.AlignCenter
+LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+
+
+def base_map(canvas, route):
+    settings = QgsMapSettings(canvas.mapSettings())
+    settings.setDestinationCrs(route.crs)
+    settings.setRotation(0)
+    settings.setDevicePixelRatio(1)
+    settings.setOutputDpi(DPI)
+    settings.setOutputSize(QSize(3370, 2696))
+    settings.setBackgroundColor(QColor('#edf3ef'))
+    settings.setFlag(Qgis.MapSettingsFlag.DrawSelection, False)
+    extent = route.line.boundingBox()
+    extent.grow(max(extent.width(), extent.height()) * 0.10)
+    settings.setExtent(extent)
+    if not settings.hasValidSettings():
+        raise ValueError(text('Invalid route extent.', '路线范围无效。'))
+    job = QgsMapRendererSequentialJob(settings)
+    job.start()
+    job.waitForFinished()
+    image = job.renderedImage()
+    if job.errors() or image.isNull():
+        details = '\n'.join(error.message for error in job.errors())
+        raise RuntimeError(text('Map rendering failed. Check visible layers.', '地图绘制失败，请检查可见图层。') + '\n' + details)
+    return image, settings.visibleExtent()
+
+
+def label(painter, rect, value, size=36, color=INK, bold=False, align=LEFT):
+    font = QFont(painter.font())
+    font.setPixelSize(size)
+    font.setBold(bold)
+    painter.setFont(font)
+    painter.setPen(QColor(color))
+    content = painter.fontMetrics().elidedText(str(value), Qt.TextElideMode.ElideRight, int(rect.width()))
+    painter.drawText(rect, align, content)
+
+
+def marker_positions(anchors):
+    used = []
+    for anchor in anchors:
+        best = anchor
+        clearance = -1
+        for radius in (0, 86, 168, 250, 332):
+            for step in range(1 if radius == 0 else 16):
+                angle = step * math.pi / 8
+                candidate = anchor + QPointF(radius * math.cos(angle), radius * math.sin(angle))
+                if not MAP.adjusted(45, 45, -45, -45).contains(candidate):
+                    continue
+                distance = min((math.hypot(pos.x() - candidate.x(), pos.y() - candidate.y()) for pos in used), default=1000)
+                if distance > clearance:
+                    best, clearance = candidate, distance
+                if distance >= 84:
+                    break
+            if clearance >= 84:
+                break
+        used.append(best)
+    return used
+
+
+def draw_map(painter, route, points, image, extent):
+    def project(point):
+        return QPointF(MAP.left() + (point.x() - extent.xMinimum()) * MAP.width() / extent.width(),
+                       MAP.top() + (extent.yMaximum() - point.y()) * MAP.height() / extent.height())
+
+    painter.drawImage(MAP, image)
+    painter.fillRect(MAP, QColor(255, 255, 255, 32))
+    path = QPolygonF([project(point) for point in route.line.asPolyline()])
+    for color, width in [('white', 23), (TEAL, 12)]:
+        painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawPolyline(path)
+    anchors = [project(route.point(value)) for value in points]
+    positions = marker_positions(anchors)
+    for anchor, position in zip(anchors, positions):
+        if anchor != position:
+            painter.setPen(QPen(QColor(INK), 5))
+            painter.drawLine(anchor, position)
+            painter.setBrush(QColor('#ffc768'))
+            painter.drawEllipse(anchor, 10, 10)
+    for index, position in enumerate(positions, 1):
+        painter.setBrush(QColor('#ffc768'))
+        painter.setPen(QPen(QColor(INK), 5))
+        painter.drawEllipse(position, 36, 36)
+        label(painter, QRectF(position.x()-35, position.y()-34, 70, 68), index, 34 if index < 100 else 26, INK, True, CENTER)
+    painter.fillRect(QRectF(2840, 397, 112, 172), QColor('white'))
+    label(painter, QRectF(2840, 397, 112, 65), 'N', 42, INK, True, CENTER)
+    painter.setBrush(QColor(INK))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawPolygon(QPolygonF([QPointF(2896, 458), QPointF(2930, 545), QPointF(2896, 525), QPointF(2862, 545)]))
+    target = extent.width() / 6
+    power = 10 ** math.floor(math.log10(target))
+    scale = max(value * power for value in (1, 2, 5) if value * power <= target)
+    length = MAP.width() * scale / extent.width()
+    painter.fillRect(QRectF(150, 2505, length+100, 130), QColor('white'))
+    label(painter, QRectF(160, 2505, length+80, 75), f'{scale:g} {route.unit}', 34, INK, True, CENTER)
+    painter.fillRect(QRectF(200, 2587, length, 16), QColor(INK))
+    painter.fillRect(QRectF(200 + length/2, 2590, length/2-3, 10), QColor('white'))
+
+
+def draw_page(painter, route, points, image, extent, page, count):
+    if not painter.isActive():
+        raise OSError(text('Cannot open drawing device.', '无法创建绘图设备。'))
+    painter.save()
+    try:
+        painter.setWindow(0, 0, 4200, 2970)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(QRectF(0, 0, 4200, 2970), QColor('white'))
+        painter.fillRect(QRectF(130, 115, 22, 192), QColor(TEAL))
+        label(painter, QRectF(205, 86, 2660, 135), text('Rest point plan', '休息点布置图'), 91, INK, True)
+        label(painter, QRectF(207, 218, 2660, 98), route.name, 49, MUTED)
+        label(painter, QRectF(3020, 104, 1050, 86), text('ROUTE LENGTH', '路线全长'), 34, MUTED, True, RIGHT)
+        label(painter, QRectF(3020, 180, 1050, 126), f'{route.line.length():,.2f} {route.unit}', 68, TEAL, True, RIGHT)
+        draw_map(painter, route, points, image, extent)
+        painter.fillRect(QRectF(3050, 375, 1020, 127), QColor(INK))
+        label(painter, QRectF(3090, 375, 940, 127), text(f'Rest points  /  {len(points)}', f'休息点明细  /  {len(points)} 个'), 49, 'white', True)
+        columns = [(3060, 160), (3230, 398), (3638, 422)]
+        titles = text(['ID', 'Gap', 'Chainage'], ['点号', '距上一点', '起点里程'])
+        for (left, width), title in zip(columns, titles):
+            label(painter, QRectF(left, 510, width, 100), title, 36, MUTED, True, CENTER)
+        for row, index in enumerate(range(page*ROWS, min((page+1)*ROWS, len(points)))):
+            top = 615 + row*86
+            if row % 2 == 0:
+                painter.fillRect(QRectF(3050, top, 1020, 86), QColor('#eef5f3'))
+            gap = f'{abs(points[index] - points[index-1]):.2f}' if index else '—'
+            for (left, width), value in zip(columns, (index+1, gap, f'{points[index]:.2f}')):
+                label(painter, QRectF(left, top, width, 86), value, 37, INK, False, CENTER)
+        label(painter, QRectF(3050, 2535, 1020, 105), text('Plan distances', '平面距离单位') + f' · {route.unit}', 36, MUTED)
+        painter.fillRect(QRectF(130, 2725, 3940, 4), QColor('#b5ceca'))
+        label(painter, QRectF(130, 2750, 2630, 98), f'{route.crs.authid() or route.crs.description()}   /   A3   /   ' + text('Grid north up', '坐标北朝上'), 36, MUTED)
+        label(painter, QRectF(3050, 2750, 1020, 98), text('Sheet', '图纸') + f'   {page+1:02d} / {count:02d}', 39, INK, True, RIGHT)
+    finally:
+        painter.restore()
+
+
+def export_sheets(path, canvas, route, points):
+    pages = math.ceil(len(points) / ROWS)
+    pdf = path.suffix.lower() == '.pdf'
+    targets = [path] if pdf else [path if index == 0 else path.with_name(f'{path.stem}_{index+1:02d}.png') for index in range(pages)]
+    for target in targets:
+        if target.exists():
+            raise FileExistsError(text('Choose a new filename: ', '文件已存在，请更名：') + target.name)
+    image, extent = base_map(canvas, route)
+    with tempfile.TemporaryDirectory(dir=str(path.parent)) as folder:
+        drafts = [Path(folder) / target.name for target in targets]
+        if pdf:
+            writer = QPdfWriter(str(drafts[0]))
+            writer.setResolution(DPI)
+            writer.setPageLayout(QPageLayout(QPageSize(QPageSize.PageSizeId.A3), QPageLayout.Orientation.Landscape, QMarginsF()))
+            writer.setTitle(route.name + ' · ' + text('Rest point plan', '休息点布置图'))
+            with QPainter(writer) as painter:
+                for page in range(pages):
+                    if page and not writer.newPage():
+                        raise OSError(text('Cannot append a PDF page.', '无法添加 PDF 页面。'))
+                    draw_page(painter, route, points, image, extent, page, pages)
+            del writer
+        else:
+            for page, draft in enumerate(drafts):
+                sheet = QImage(round(420*DPI/25.4), round(297*DPI/25.4), QImage.Format.Format_RGB32)
+                sheet.setDotsPerMeterX(round(DPI/0.0254))
+                sheet.setDotsPerMeterY(round(DPI/0.0254))
+                with QPainter(sheet) as painter:
+                    draw_page(painter, route, points, image, extent, page, pages)
+                if not sheet.save(str(draft), 'PNG'):
+                    raise OSError(text('Cannot save PNG.', '无法保存 PNG。'))
+        published = []
+        try:
+            for draft, target in zip(drafts, targets):
+                if os.name == 'nt':
+                    draft.rename(target)
+                else:
+                    os.link(draft, target)
+                published.append(target)
+        except OSError:
+            for target in published:
+                target.unlink(missing_ok=True)
+            raise
+    return pages

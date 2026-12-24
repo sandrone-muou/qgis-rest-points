@@ -1,39 +1,51 @@
-# 休息点沿线测距 2.0.0
+# Rest Points for QGIS
 
-在 QGIS 里沿一条游线连续布置休息点。光标旁显示到上一点的沿线距离，侧栏列出每个点的间距和里程。作者为 `sandrone-muou`，适用于 QGIS 4.x，测试环境为 Windows 上的 QGIS 4.4。
+English · [简体中文](README.zh-CN.md) · [Download the latest plugin ZIP](https://github.com/sandrone-muou/qgis-rest-points/releases/latest/download/qgis-rest-points.zip)
 
-## 从选线到保存
+Place numbered rest points along a route, preview the distance from the previous stop, and export a printable A3 plan or editable GeoPackage. The plugin runs in QGIS 4.x and has been tested on Windows with QGIS 4.4.
 
-1. 在 QGIS 的「插件 → 管理并安装插件 → 从 ZIP 安装」中选择 `QGIS_休息点沿线测距.zip`。启用插件，点击工具栏上的绿色路线图标。
-2. 加载自绘路线。只有一个可用图层时自动选中。图层中有多条路线时，可先在 QGIS 中选中一条要素再打开插件，或从侧栏选择。点击「定位」查看整条线。
-3. 点击「开始布点」，在路线附近移动光标。橙色圆点代表吸附位置。看准位置后单击左键，地图上会出现编号。
-4. 沿线移动鼠标，橙色虚线标出候选路段，光标旁显示下一点的编号和间距。每次单击确认一个点。默认吸附范围为 10 个屏幕像素，可调至 1–100 像素。遇到靠得很近的折返路段时，先放大地图再点选。
-5. 至少布置两个点后，点击「保存为 GeoPackage」。选择新文件名，插件会自动加载两个成果图层并清除本轮草稿。继续在地图上点击即可开始下一轮。取消保存或写入失败时可以继续编辑。
+## Install
 
-## 修改点位
+1. Download **qgis-rest-points.zip** from [Releases](https://github.com/sandrone-muou/qgis-rest-points/releases). Use the plugin asset rather than GitHub's source archive.
+2. In QGIS, open **Plugins → Manage and Install Plugins → Install from ZIP**. Select the downloaded ZIP and enable **Rest Points**.
+3. Click the green route icon. English is the default. Use the language selector at the top of the panel to switch to Chinese. QGIS remembers your choice.
 
-| 想做什么 | 操作 |
+## Place and edit points
+
+Load a line layer and choose a continuous feature. A single available route is selected automatically. For a layer with many routes, select one feature in QGIS before opening the panel. Click **Zoom** to frame the route.
+
+| Action | How |
 | --- | --- |
-| 找到一个点 | 单击表格行高亮对应编号，双击将它移到地图中央。 |
-| 调整中间点 | 选中行，点「移动选中点」，在路线上单击新位置。光标旁依次显示与前一点、后一点的间距。右键或 Esc 取消移动。 |
-| 删除一个点 | 选中行，点「删除选中点」。后续点自动重新编号，间距随之更新。 |
-| 撤回操作 | 点击「撤销」或在布点时按退格键。点「重做」恢复。清空也可撤销。 |
-| 暂时看底图 | 右键、Esc 或「暂停布点」可暂停。切换工具或关闭面板时保留本轮点位，重新打开后点「继续布点」。 |
-| 换路线 | 保存或清空本轮点位后再选择路线。切换路线会结束上一条路线的撤销历史。 |
+| Place points | Click **Start placing points**. Move near the line until the orange marker appears. Left-click to confirm each stop. Adjust **Snap** from 1 to 100 pixels as needed. |
+| Inspect distances | The dashed line and cursor label preview the next gap. The table lists confirmed gaps and chainages. Double-click a row to center the map. |
+| Move or remove a stop | Select a row and click **Move point** or **Delete point**. When moving an interior stop, the two readings show gaps to the previous and next stops. |
+| Pause or cancel a move | Right-click or press Esc. Click **Resume** to keep placing points. |
+| Correct mistakes | Press Backspace on the map or click **Undo**. **Redo** reapplies edits. Clearing a draft can also be undone until you change routes. |
 
-草稿只在当前工程会话中保留。关闭工程、退出 QGIS 或重装插件前，请先保存需要保留的点位。布点期间使用开始时的路线形状。原线修改后，如需使用新线形，请先保存或清空草稿。
+Drafts live in the current project session. Save before closing the project or reloading the plugin. If the source line changes, finish or clear the draft to refresh the route.
 
-## 距离怎么算
+## Export a plan
 
-每条路线应为一个折线要素，支持普通折线和只有一个部分的多线。里程按绘线方向从首顶点起算，相邻间距取两次点击位置的里程差绝对值。合计按点击顺序累加，折返时也会累计。闭合线按同一规则计算，跨起点时请留意两端里程。
+Click **Export sheet** after placing at least one point. Choose PDF or PNG and a new filename. The sheet uses the current interface language and visible map layers, fits the whole route, and adds numbered stops, grid north, a scale bar, CRS and a spacing table. Hide unrelated layers before exporting. The draft stays editable.
 
-插件使用路线图层坐标系下的二维平面长度。G01、G06 自绘路线使用 EPSG:4547，单位为米。经纬度图层的单位为度，需要米制间距时请先把路线另存为适合当地的米制投影坐标系。
+Each landscape A3 sheet lists up to 22 points. PDF combines pages in one document. PNG writes one 300 dpi image per page (`plan.png`, `plan_02.png`, …). **Export last** uses the most recent GeoPackage save in this session when the draft is empty.
 
-## 成果字段
+## Save editable data
 
-| 图层 | 字段 |
-| --- | --- |
-| `rest_points` | `point_no` 点号，`chainage` 起点里程，`distance_from_prev` 距上一点的距离（首点为空）。 |
-| `route_segment` | `segment_no` 段号，`from_point` 和 `to_point` 起止点号，`from_chain` 和 `to_chain` 起止里程，`distance` 分段长度。线段方向跟随点选顺序。 |
+With two or more points, click **Save GPKG**. Choose a new file. QGIS loads both layers and clears the draft on success. Canceling or a failed write preserves it.
 
-两层均有 `unit` 距离单位、`route_layer` 来源图层名和 `route_fid` 来源要素编号。保存时使用新文件，重名时请另取文件名。
+- `rest_points`: `point_no`, `chainage`, `distance_from_prev` (empty for the first stop).
+- `route_segment`: `segment_no`, `from_point`, `to_point`, `from_chain`, `to_chain`, `distance`. Geometry follows click order.
+- Both layers include `unit`, `route_layer`, and `route_fid`.
+
+Chainage is the planar distance from the first vertex. Gaps are absolute differences in chainage, including on loops. Backtracking adds to the total. Use a locally appropriate projected CRS for metric measurements. Geographic layers use degrees. Each feature must be a LineString or single-part MultiLineString.
+
+## Build and release
+
+Run `python build.py` with Python 3.10+ from the repository root. The installable ZIP is written beside the repository. The internal plugin directory retains its original name for upgrades.
+
+Update `metadata.txt`, test the ZIP in QGIS, then commit and push. Push a matching version tag such as `v2.1.0` to trigger [GitHub Actions](.github/workflows/release.yml). It validates the tag, builds the ZIP, and publishes a GitHub Release with `SHA256SUMS.txt`.
+
+## License
+
+Rest Points is licensed under the [Apache License 2.0](LICENSE). Author: `sandrone-muou`.

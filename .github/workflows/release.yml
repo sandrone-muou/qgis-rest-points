@@ -1,0 +1,35 @@
+name: Build and release QGIS plugin
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate version and build plugin
+        run: python3 build.py --tag "$GITHUB_REF_NAME" --output qgis-rest-points.zip
+      - name: Publish installable ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sha256sum qgis-rest-points.zip > SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" qgis-rest-points.zip SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Rest Points $GITHUB_REF_NAME" \
+              --notes 'Install qgis-rest-points.zip via QGIS 4 → Plugins → Install from ZIP. English and Chinese are available in the panel.
+
+          请下载 qgis-rest-points.zip，在 QGIS 4 插件管理器中从 ZIP 安装。面板顶部可切换中文。' \
+              qgis-rest-points.zip SHA256SUMS.txt
+          fi

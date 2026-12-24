@@ -9,6 +9,8 @@ from qgis.core import (
     QgsUnitTypes, QgsVectorFileWriter, QgsVectorLayer,
 )
 
+from .language import text
+
 
 def polyline(geometry):
     if geometry.isNull() or geometry.isEmpty():
@@ -26,7 +28,7 @@ def polyline(geometry):
 
 def distance_unit(crs):
     units = crs.mapUnits()
-    return '米' if units == QgsUnitTypes.DistanceMeters else QgsUnitTypes.toAbbreviatedString(units)
+    return text('m', '米') if units == QgsUnitTypes.DistanceMeters else QgsUnitTypes.toAbbreviatedString(units)
 
 
 class Route:
@@ -35,7 +37,10 @@ class Route:
         self.name = layer.name()
         self.crs = layer.crs()
         self.line = line
-        self.unit = distance_unit(self.crs)
+
+    @property
+    def unit(self):
+        return distance_unit(self.crs)
 
     def point(self, measure):
         return self.line.interpolate(measure).asPoint()
@@ -82,19 +87,19 @@ class Route:
                 leg.setGeometry(self.segment(previous, current))
                 leg.setAttributes([index, index, index + 1, gap, *origin, previous, current])
                 if not legs.dataProvider().addFeature(leg):
-                    raise ValueError('生成路线片段失败')
+                    raise ValueError(text('Could not create route segment.', '生成路线片段失败'))
             stop = QgsFeature(stops.fields())
             stop.setGeometry(self.line.interpolate(current))
             stop.setAttributes([index + 1, current, gap, *origin])
             if not stops.dataProvider().addFeature(stop):
-                raise ValueError('生成休息点失败')
+                raise ValueError(text('Could not create rest point.', '生成休息点失败'))
         return stops, legs
 
 
 def save_package(path, route, points):
     path = Path(path)
     if path.exists():
-        raise FileExistsError('文件已存在，请换一个新文件名。')
+        raise FileExistsError(text('Choose a new filename. This file already exists.', '文件已存在，请换一个新文件名。'))
     project = QgsProject.instance()
     writer = QgsVectorFileWriter
     with tempfile.TemporaryDirectory(dir=str(path.parent)) as folder:
@@ -107,16 +112,16 @@ def save_package(path, route, points):
                 options.actionOnExistingFile = writer.ActionOnExistingFile.CreateOrOverwriteLayer
             result = writer.writeAsVectorFormatV3(layer, str(draft), project.transformContext(), options)
             if result[0] != writer.WriterError.NoError:
-                raise OSError(result[1] or '无法写入 GeoPackage')
+                raise OSError(result[1] or text('Could not write GeoPackage.', '无法写入 GeoPackage'))
         if os.name == 'nt':
             draft.rename(path)
         else:
             os.link(draft, path)
-    stops = QgsVectorLayer(f'{path}|layername=rest_points', f'{path.stem} · 休息点', 'ogr')
-    legs = QgsVectorLayer(f'{path}|layername=route_segment', f'{path.stem} · 相邻路段', 'ogr')
+    stops = QgsVectorLayer(f'{path}|layername=rest_points', f'{path.stem} · ' + text('Rest points', '休息点'), 'ogr')
+    legs = QgsVectorLayer(f'{path}|layername=route_segment', f'{path.stem} · ' + text('Segments', '相邻路段'), 'ogr')
     if (not stops.isValid() or not legs.isValid() or stops.featureCount() != len(points)
             or legs.featureCount() != len(points) - 1):
-        raise OSError(f'文件已写出，请检查图层是否完整。\n{path}')
+        raise OSError(text('Check the exported layers.', '文件已写出，请检查图层是否完整。') + f'\n{path}')
     stops.setRenderer(QgsSingleSymbolRenderer(QgsMarkerSymbol.createSimple({
         'name': 'circle', 'color': '#08776a', 'outline_color': 'white', 'outline_width': '0.45', 'size': '3.8',
     })))
@@ -126,4 +131,4 @@ def save_package(path, route, points):
     added = project.addMapLayers([legs, stops])
     if len(added) != 2:
         project.removeMapLayers([layer.id() for layer in added])
-        raise OSError(f'文件已保存，请手动加载。\n{path}')
+        raise OSError(text('Saved. Load the file manually.', '文件已保存，请手动加载。') + f'\n{path}')
