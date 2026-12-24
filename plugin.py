@@ -1,569 +1,456 @@
-import math
-import os
+from pathlib import Path
 
-from qgis.PyQt.QtCore import QMetaType, Qt
-from qgis.PyQt.QtGui import QColor
-from qgis.PyQt.QtWidgets import (
-    QAction,
-    QComboBox,
-    QDockWidget,
-    QFileDialog,
-    QLabel,
-    QMessageBox,
-    QPushButton,
-    QSpinBox,
-    QVBoxLayout,
-    QWidget,
-)
-from qgis.core import (
-    QgsCoordinateTransform,
-    QgsFeature,
-    QgsFeatureRequest,
-    QgsField,
-    QgsGeometry,
-    QgsLineSymbol,
-    QgsLineString,
-    QgsMarkerSymbol,
-    QgsPointXY,
-    QgsProject,
-    QgsSingleSymbolRenderer,
-    QgsUnitTypes,
-    QgsVectorFileWriter,
-    QgsVectorLayer,
-    QgsWkbTypes,
-)
-from qgis.gui import QgsMapTool, QgsRubberBand
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import Qt, QEvent, QObject, QTimer
+from qgis.PyQt.QtGui import QAction, QIcon
+from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox
+from qgis.core import Qgis, QgsCsException, QgsFeatureRequest, QgsProject, QgsVectorLayer, QgsWkbTypes
+
+from .canvas import Overlays, PlacementTool
+from .panel import Panel
+from .route import Route, distance_unit, polyline, save_package
 
 
-class RestPointDistancePlugin:
+class RestPointDistancePlugin(QObject):
     def __init__(self, iface):
+        super().__init__()
         self.iface = iface
         self.canvas = iface.mapCanvas()
-        self.action = None
-        self.dock = None
-        self.map_tool = None
-        self.original_map_tool = None
-        self.route_layer = None
-        self.route_feature_id = None
-        self.route_geometry = None
-        self.route_line = None
-        self.route_crs = None
-        self.route_transform = None
-        self.distance_unit = None
-        self.distance_unit_name = None
-        self.snap_tolerance_pixels = 10
-        self.placed_points = []
-        self.point_band = None
-        self.segment_bands = []
-        self.preview_point_band = None
-        self.preview_segment_band = None
-        self.preview_distance = None
+        self.project = QgsProject.instance()
+        self.route = None
+        self.points = ()
+        self.history = []
+        self.future = []
+        self.moving = None
+        self.folder = None
+        self.previous = None
+        self.layers = {}
+        self.connections = []
+        self.refresh = QTimer(self)
+        self.refresh.setSingleShot(True)
+        self.refresh.timeout.connect(self.list_layers)
 
     def initGui(self):
-        self.action = QAction('休息点沿线测距', self.iface.mainWindow())
+        window = self.iface.mainWindow()
+        icon = QIcon(str(Path(__file__).with_name('route.svg')))
+        self.action = QAction(icon, '休息点沿线测距', window)
         self.action.triggered.connect(self.open_dock)
         self.iface.addToolBarIcon(self.action)
-        self.iface.addPluginToMenu('休息点沿线测距', self.action)
-        self._build_dock()
+        self.iface.addPluginToMenu(self.action.text(), self.action)
+        self.panel = panel = Panel(window)
+        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, panel)
+        panel.hide()
+        self.tool = PlacementTool(self)
+        self.overlay = Overlays(self.canvas)
+        self.canvas.viewport().installEventFilter(self)
+        panel.routes.activated.connect(self.list_features)
+        panel.features.activated.connect(self.select_route)
+        panel.zoom.clicked.connect(self.zoom)
+        panel.toggle.clicked.connect(self.toggle)
+        panel.undo.clicked.connect(self.undo)
+        panel.redo.clicked.connect(self.redo)
+        panel.clear.clicked.connect(self.clear)
+        panel.move_point.clicked.connect(self.move_selected)
+        panel.remove.clicked.connect(self.delete_selected)
+        panel.save.clicked.connect(self.save)
+        panel.table.itemSelectionChanged.connect(self.selection_changed)
+        panel.table.cellDoubleClicked.connect(self.center)
+        panel.visibilityChanged.connect(self.visibility)
+        self.connections = [
+            (self.project.layersAdded, self.schedule), (self.project.layersRemoved, self.schedule),
+            (self.project.cleared, self.new_project), (self.canvas.extentsChanged, self.redraw),
+            (self.canvas.destinationCrsChanged, self.redraw), (self.canvas.mapToolSet, self.tool_changed),
+        ]
+        for signal, handler in self.connections:
+            signal.connect(handler)
+        self.update_panel()
 
     def unload(self):
-        self._stop_map_tool()
-        self._clear_bands()
-        if self.dock is not None:
-            self.iface.removeDockWidget(self.dock)
-            self.dock.deleteLater()
-            self.dock = None
-        if self.action is not None:
-            self.iface.removeToolBarIcon(self.action)
-            self.iface.removePluginMenu('休息点沿线测距', self.action)
-            self.action.deleteLater()
-            self.action = None
-
-    def _build_dock(self):
-        self.dock = QDockWidget('休息点沿线测距', self.iface.mainWindow())
-        self.dock.setObjectName('RestPointDistanceDock')
-        panel = QWidget(self.dock)
-        layout = QVBoxLayout(panel)
-
-        layout.addWidget(QLabel('路线要素'))
-        self.route_combo = QComboBox(panel)
-        layout.addWidget(self.route_combo)
-
-        self.refresh_button = QPushButton('刷新路线列表', panel)
-        self.refresh_button.clicked.connect(self.refresh_routes)
-        layout.addWidget(self.refresh_button)
-
-        self.tolerance_label = QLabel('吸附容差（像素）', panel)
-        layout.addWidget(self.tolerance_label)
-        self.tolerance_spin = QSpinBox(panel)
-        self.tolerance_spin.setRange(1, 100)
-        self.tolerance_spin.setValue(10)
-        self.tolerance_spin.setSuffix(' px')
-        self.tolerance_spin.valueChanged.connect(self._set_tolerance)
-        layout.addWidget(self.tolerance_spin)
-
-        self.start_button = QPushButton('开始布置休息点', panel)
-        self.start_button.clicked.connect(self.start_placement)
-        layout.addWidget(self.start_button)
-
-        self.reset_button = QPushButton('清除并重新布置', panel)
-        self.reset_button.clicked.connect(self.reset_placement)
-        self.reset_button.setEnabled(False)
-        layout.addWidget(self.reset_button)
-
-        self.undo_button = QPushButton('撤销上一个选点', panel)
-        self.undo_button.clicked.connect(self.undo_last_point)
-        self.undo_button.setEnabled(False)
-        layout.addWidget(self.undo_button)
-
-        self.distance_label = QLabel('沿线距离：等待布置', panel)
-        self.distance_label.setWordWrap(True)
-        layout.addWidget(self.distance_label)
-
-        self.status_label = QLabel('选择路线后开始点选。', panel)
-        self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
-
-        self.save_button = QPushButton('保存 GeoPackage 成果', panel)
-        self.save_button.clicked.connect(self.save_result)
-        self.save_button.setEnabled(False)
-        layout.addWidget(self.save_button)
-
-        panel.setLayout(layout)
-        self.dock.setWidget(panel)
-        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
-        self.refresh_routes()
+        self.refresh.stop()
+        for layer in self.layers.values():
+            self.watch(layer, False)
+        for signal, handler in self.connections:
+            signal.disconnect(handler)
+        self.canvas.viewport().removeEventFilter(self)
+        self.panel.visibilityChanged.disconnect(self.visibility)
+        self.pause()
+        self.overlay.dispose()
+        self.tool.deleteLater()
+        self.iface.removeDockWidget(self.panel)
+        self.panel.deleteLater()
+        self.iface.removeToolBarIcon(self.action)
+        self.iface.removePluginMenu(self.action.text(), self.action)
+        self.action.deleteLater()
 
     def open_dock(self):
-        self.dock.show()
-        self.dock.raise_()
-        self.refresh_routes()
+        self.panel.show()
+        self.panel.raise_()
+        self.list_layers()
 
-    def refresh_routes(self):
-        previous = self.route_combo.currentData()
-        self.route_combo.clear()
-        candidates = self._route_candidates()
-        for layer, feature in candidates:
-            label = '{} · 要素 {}'.format(layer.name(), feature.id())
-            self.route_combo.addItem(label, '{}|{}'.format(layer.id(), feature.id()))
-
-        if previous is not None:
-            index = self.route_combo.findData(previous)
-            if index >= 0:
-                self.route_combo.setCurrentIndex(index)
-
-        self.start_button.setEnabled(bool(candidates))
-        if not candidates:
-            self.status_label.setText('项目中没有可用的单要素连续线。请加载路线图层后刷新。')
-        elif len(candidates) == 1:
-            self.status_label.setText('已自动识别唯一路线。')
-            self.route_combo.setCurrentIndex(0)
+    def visibility(self, visible):
+        if visible:
+            self.schedule()
         else:
-            if previous is None or self.route_combo.findData(previous) < 0:
-                self.route_combo.setCurrentIndex(-1)
-            self.status_label.setText('发现多条路线，请从列表中选择一条。')
+            self.pause()
+            self.overlay.draw(None, (), -1)
 
-    def _route_candidates(self):
-        candidates = []
-        for layer in QgsProject.instance().mapLayers().values():
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Leave and self.active:
+            self.end_preview()
+        return False
+
+    @property
+    def active(self):
+        return self.canvas.mapTool() is self.tool
+
+    def schedule(self, *args):
+        if self.panel.isVisible():
+            self.refresh.start(50)
+
+    def watch(self, layer, enabled):
+        if sip.isdeleted(layer):
+            return
+        for signal in (layer.editingStopped, layer.crsChanged, layer.nameChanged, layer.dataSourceChanged):
+            if enabled:
+                signal.connect(self.schedule)
+            else:
+                signal.disconnect(self.schedule)
+
+    def stale(self):
+        if not self.route:
+            return False
+        layer_id, feature_id = self.route.key
+        layer = self.project.mapLayer(layer_id)
+        if not layer or self.route.crs != layer.crs():
+            return True
+        line = polyline(layer.getFeature(feature_id).geometry())
+        return line is None or not self.route.line.equals(line)
+
+    def new_project(self):
+        self.pause()
+        self.route = None
+        self.reset()
+        self.schedule()
+
+    def list_layers(self):
+        self.refresh.stop()
+        if self.points:
+            self.redraw()
+            if self.stale():
+                self.pause()
+                self.panel.hint.setText('原路线已变化。本轮沿用原线，保存或清空后刷新。')
+            return
+        choices = self.panel.routes
+        before = choices.currentData()
+        choices.clear()
+        layers = {}
+        for layer in self.project.layerTreeRoot().layerOrder():
             if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
                 continue
-            if QgsWkbTypes.geometryType(layer.wkbType()) != QgsWkbTypes.GeometryType.LineGeometry:
+            if layer.geometryType() != Qgis.GeometryType.Line:
                 continue
-            for feature in layer.getFeatures():
-                geometry = feature.geometry()
-                if geometry.isNull() or geometry.isEmpty() or geometry.length() <= 0:
-                    continue
-                if geometry.isMultipart() and len(geometry.asMultiPolyline()) != 1:
-                    continue
-                if not geometry.isMultipart() and not geometry.asPolyline():
-                    continue
-                candidates.append((layer, feature))
-        return candidates
+            if {'segment_no', 'from_point', 'to_point', 'from_chain', 'to_chain'}.issubset(layer.fields().names()):
+                continue
+            layers[layer.id()] = layer
+            if layer.id() not in self.layers:
+                self.watch(layer, True)
+            if layer.featureCount():
+                choices.addItem(layer.name(), layer.id())
+        for key in self.layers.keys() - layers.keys():
+            self.watch(self.layers[key], False)
+        self.layers = layers
+        index = choices.findData(before) if before else -1
+        active = self.iface.activeLayer()
+        if index < 0 and active:
+            index = choices.findData(active.id())
+        choices.setCurrentIndex(0 if choices.count() == 1 else index)
+        self.list_features()
 
-    def _set_tolerance(self, value):
-        self.snap_tolerance_pixels = value
-
-    @staticmethod
-    def _distance_unit_name(unit):
-        names = {
-            QgsUnitTypes.DistanceMeters: '米',
-            QgsUnitTypes.DistanceKilometers: '千米',
-            QgsUnitTypes.DistanceFeet: '英尺',
-            QgsUnitTypes.DistanceNauticalMiles: '海里',
-            QgsUnitTypes.DistanceYards: '码',
-            QgsUnitTypes.DistanceMiles: '英里',
-            QgsUnitTypes.DistanceDegrees: '度',
-            QgsUnitTypes.DistanceCentimeters: '厘米',
-            QgsUnitTypes.DistanceMillimeters: '毫米',
-        }
-        return names.get(unit, QgsUnitTypes.toAbbreviatedString(unit))
-
-    def start_placement(self):
-        selected = self.route_combo.currentData()
-        if selected is None:
-            QMessageBox.information(self.dock, '没有可用路线', '请先选择一条路线要素。')
-            return
-
-        layer_id, feature_id_text = str(selected).rsplit('|', 1)
-        feature_id = int(feature_id_text)
-        layer = QgsProject.instance().mapLayer(layer_id)
-        request = QgsFeatureRequest().setFilterFid(feature_id)
-        feature = next(layer.getFeatures(request), None) if layer else None
-        if layer is None or feature is None:
-            QMessageBox.warning(self.dock, '路线已变化', '所选路线已从项目移除，请刷新路线列表。')
-            self.refresh_routes()
-            return
-
-        self.route_layer = layer
-        self.route_feature_id = feature_id
-        self.route_geometry = QgsGeometry(feature.geometry())
-        self.route_crs = layer.crs()
-        if self.route_geometry.isMultipart():
-            self.route_line = self.route_geometry.constGet().geometryN(0).clone()
-            route_vertices = self.route_geometry.asMultiPolyline()[0]
-        else:
-            self.route_line = self.route_geometry.constGet().clone()
-            route_vertices = self.route_geometry.asPolyline()
-        if not isinstance(self.route_line, QgsLineString) or len(route_vertices) < 2:
-            QMessageBox.warning(self.dock, '路线类型不支持', '请选择由至少两个顶点组成的连续折线。')
-            return
-
-        self.distance_unit = self.route_crs.mapUnits()
-        self.distance_unit_name = self._distance_unit_name(self.distance_unit)
-        canvas_crs = self.canvas.mapSettings().destinationCrs()
-        self.route_transform = QgsCoordinateTransform(canvas_crs, self.route_crs, QgsProject.instance())
-        self._stop_map_tool()
-        self.reset_placement()
-        self.original_map_tool = self.canvas.mapTool()
-        self.map_tool = RestPointMapTool(self.canvas, self)
-        self.canvas.setMapTool(self.map_tool)
-        self.status_label.setText('请在地图上点选第一个休息点。')
-
-    def _snap_canvas_point(self, canvas_point):
-        route_point = self.route_transform.transform(canvas_point)
-        squared_distance, snapped_point, _, _ = self.route_geometry.closestSegmentWithContext(route_point)
-        if squared_distance < 0:
-            return None
-
-        canvas_snap = self.route_transform.transform(snapped_point, QgsCoordinateTransform.TransformDirection.Reverse)
-        pixel_point = self.canvas.getCoordinateTransform().transform(canvas_point)
-        pixel_snap = self.canvas.getCoordinateTransform().transform(canvas_snap)
-        pixel_distance = math.hypot(pixel_point.x() - pixel_snap.x(), pixel_point.y() - pixel_snap.y())
-        if pixel_distance > self.snap_tolerance_pixels:
-            return None
-
-        chainage = self.route_geometry.lineLocatePoint(QgsGeometry.fromPointXY(snapped_point))
-        if chainage < 0:
-            return None
-        return snapped_point, chainage
-
-    def handle_canvas_click(self, canvas_point):
-        try:
-            snapped = self._snap_canvas_point(canvas_point)
-            if snapped is None:
-                self.status_label.setText('点击位置超出吸附范围，请靠近路线后重试。')
-                return
-            snapped_point, chainage = snapped
-            self.placed_points.append((snapped_point, chainage))
-            self._clear_preview()
-            self._update_bands()
-            self.undo_button.setEnabled(True)
-            if len(self.placed_points) == 1:
-                self.distance_label.setText('沿线距离：等待第二个休息点')
-                self.status_label.setText('第一个点已确定。移动光标可预览第二点距离，点击确认。')
+    def list_features(self):
+        features = self.panel.features
+        features.clear()
+        layer = self.project.mapLayer(self.panel.routes.currentData() or '')
+        if layer and layer.crs().isValid():
+            unit = distance_unit(layer.crs())
+            selected = layer.selectedFeatureIds()
+            name = next((key for key in ('road_id', 'name', '名称') if key in layer.fields().names()), None)
+            request = QgsFeatureRequest()
+            if name:
+                request.setSubsetOfAttributes([name], layer.fields())
             else:
-                distance = abs(self.placed_points[-1][1] - self.placed_points[-2][1])
-                self.distance_label.setText('第 {} 段沿线距离：{:.2f} {}'.format(
-                    len(self.placed_points) - 1, distance, self.distance_unit_name,
-                ))
-                self.status_label.setText('已布置 {} 个休息点。继续点击可增加点位，或保存成果。'.format(
-                    len(self.placed_points),
-                ))
-                self.save_button.setEnabled(True)
-                self.reset_button.setEnabled(True)
-        except Exception as error:
-            self.status_label.setText('点位处理失败：{}'.format(error))
+                request.setNoAttributes()
+            for feature in layer.getFeatures(request):
+                line = feature.geometry()
+                if line.isEmpty() or (line.isMultipart() and line.constGet().numGeometries() != 1):
+                    continue
+                length = line.length()
+                if length <= 0 or QgsWkbTypes.isCurvedType(line.wkbType()):
+                    continue
+                title = str(feature[name]) if name and feature[name] else '路线'
+                features.addItem(f'{title}  ·  #{feature.id()}  ·  {length:.2f} {unit}', str(feature.id()))
+            index = -1
+            if self.route and self.route.key[0] == layer.id():
+                index = features.findData(str(self.route.key[1]))
+            if index < 0 and len(selected) == 1:
+                index = features.findData(str(selected[0]))
+            features.setCurrentIndex(0 if features.count() == 1 else index)
+        features.setVisible(features.count() > 1)
+        self.select_route()
 
-    def handle_canvas_move(self, canvas_point):
-        if not self.placed_points:
-            self._clear_preview()
-            return
-        try:
-            snapped = self._snap_canvas_point(canvas_point)
-            if snapped is None:
-                self._clear_preview()
-                self.distance_label.setText('沿线距离：光标超出吸附范围')
-                return
-            self._show_preview(snapped[0], snapped[1])
-        except Exception as error:
-            self._clear_preview()
-            self.status_label.setText('预览计算失败：{}'.format(error))
+    def select_route(self):
+        layer = self.project.mapLayer(self.panel.routes.currentData() or '')
+        feature_id = self.panel.features.currentData()
+        current = None
+        if layer and feature_id is not None and layer.crs().isValid():
+            feature = layer.getFeature(int(feature_id))
+            line = polyline(feature.geometry())
+            if line:
+                current = Route(layer, feature, line)
+        if self.route and (not current or current.key != self.route.key or current.crs != self.route.crs
+                           or not current.line.equals(self.route.line)):
+            self.pause()
+            self.history.clear()
+            self.future.clear()
+        self.route = current
+        self.update_panel()
 
-    def _show_preview(self, route_point, chainage):
-        self._clear_preview()
-        _, first_chainage = self.placed_points[-1]
-        distance = abs(chainage - first_chainage)
-        segment = self.route_line.curveSubstring(min(first_chainage, chainage), max(first_chainage, chainage))
-        segment_geometry = QgsGeometry(segment)
-        segment_geometry.transform(QgsCoordinateTransform(
-            self.route_crs,
-            self.canvas.mapSettings().destinationCrs(),
-            QgsProject.instance(),
-        ))
-        self.preview_segment_band = QgsRubberBand(self.canvas, QgsWkbTypes.GeometryType.LineGeometry)
-        self.preview_segment_band.setColor(QColor('#1769aa'))
-        self.preview_segment_band.setWidth(3)
-        self.preview_segment_band.setToGeometry(segment_geometry, None)
-        self.preview_segment_band.show()
-
-        self.preview_point_band = QgsRubberBand(self.canvas, QgsWkbTypes.GeometryType.PointGeometry)
-        self.preview_point_band.setColor(QColor('#1769aa'))
-        self.preview_point_band.setIcon(QgsRubberBand.IconType.ICON_CIRCLE)
-        self.preview_point_band.setIconSize(12)
-        self.preview_point_band.setWidth(2)
-        canvas_point = self.route_transform.transform(route_point, QgsCoordinateTransform.TransformDirection.Reverse)
-        self.preview_point_band.addPoint(canvas_point)
-        self.preview_point_band.show()
-
-        self.preview_distance = distance
-        self.distance_label.setText('沿线距离（光标预览）：{:.2f} {}'.format(distance, self.distance_unit_name))
-        self.status_label.setText('移动光标调整第二点位置，单击地图确认。')
-
-    def _update_bands(self):
-        self._clear_bands()
-        for previous, current in zip(self.placed_points, self.placed_points[1:]):
-            first_measure = previous[1]
-            second_measure = current[1]
-            segment = self.route_line.curveSubstring(min(first_measure, second_measure), max(first_measure, second_measure))
-            segment_band = QgsRubberBand(self.canvas, QgsWkbTypes.GeometryType.LineGeometry)
-            segment_band.setColor(QColor('#1769aa'))
-            segment_band.setWidth(3)
-            segment_geometry = QgsGeometry(segment)
-            segment_geometry.transform(QgsCoordinateTransform(self.route_crs, self.canvas.mapSettings().destinationCrs(), QgsProject.instance()))
-            segment_band.setToGeometry(segment_geometry, None)
-            segment_band.show()
-            self.segment_bands.append(segment_band)
-
-        self.point_band = QgsRubberBand(self.canvas, QgsWkbTypes.GeometryType.PointGeometry)
-        self.point_band.setColor(QColor('#d73027'))
-        self.point_band.setIcon(QgsRubberBand.IconType.ICON_CIRCLE)
-        self.point_band.setIconSize(12)
-        self.point_band.setWidth(2)
-        for route_point, _ in self.placed_points:
-            canvas_point = self.route_transform.transform(route_point, QgsCoordinateTransform.TransformDirection.Reverse)
-            self.point_band.addPoint(canvas_point, False)
-        self.point_band.show()
-
-    def reset_placement(self):
-        self.placed_points = []
-        self._clear_bands()
-        self._clear_preview()
-        self.distance_label.setText('沿线距离：等待布置')
-        self.save_button.setEnabled(False)
-        self.reset_button.setEnabled(False)
-        self.undo_button.setEnabled(False)
-        if self.map_tool is not None and self.canvas.mapTool() is self.map_tool:
-            self.status_label.setText('请在地图上点选第一个休息点。')
-
-    def undo_last_point(self):
-        if not self.placed_points:
-            return
-        self.placed_points.pop()
-        self._clear_preview()
-        self._update_bands()
-        self.save_button.setEnabled(False)
-        self.reset_button.setEnabled(bool(self.placed_points))
-        self.undo_button.setEnabled(bool(self.placed_points))
-        if self.placed_points:
-            self.distance_label.setText('沿线距离：等待第二个休息点')
-            self.status_label.setText('已撤销第二点。移动光标预览距离，单击确认。')
-        else:
-            self.distance_label.setText('沿线距离：等待布置')
-            self.reset_button.setEnabled(False)
-            self.status_label.setText('已撤销第一个点，请重新点选。')
-
-    def _clear_preview(self):
-        if self.preview_point_band is not None:
-            self.preview_point_band.reset(QgsWkbTypes.GeometryType.PointGeometry)
-            self.preview_point_band = None
-        if self.preview_segment_band is not None:
-            self.preview_segment_band.reset(QgsWkbTypes.GeometryType.LineGeometry)
-            self.preview_segment_band = None
-        self.preview_distance = None
-
-    def _clear_bands(self):
-        if self.point_band is not None:
-            self.point_band.reset(QgsWkbTypes.GeometryType.PointGeometry)
-            self.point_band = None
-        for segment_band in self.segment_bands:
-            segment_band.reset(QgsWkbTypes.GeometryType.LineGeometry)
-        self.segment_bands = []
-        self._clear_preview()
-
-    def _stop_map_tool(self):
-        if self.map_tool is not None and self.canvas.mapTool() is self.map_tool:
-            if self.original_map_tool is not None:
-                self.canvas.setMapTool(self.original_map_tool)
-            else:
-                self.canvas.unsetMapTool(self.map_tool)
-        self.map_tool = None
-        self.original_map_tool = None
-
-    def save_result(self):
-        if len(self.placed_points) < 2:
-            return
-        default_name = '休息点沿线距离.gpkg'
-        path, _ = QFileDialog.getSaveFileName(self.dock, '保存休息点成果', default_name, 'GeoPackage (*.gpkg)')
-        if not path:
-            return
-        if not path.lower().endswith('.gpkg'):
-            path += '.gpkg'
-        if os.path.exists(path):
-            answer = QMessageBox.question(self.dock, '覆盖文件', '文件已存在，是否覆盖？')
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+    def zoom(self):
+        if self.route:
+            extent = self.route.line.boundingBox()
+            extent.grow(max(extent.width(), extent.height()) * 0.08)
             try:
-                os.remove(path)
-            except OSError as error:
-                QMessageBox.critical(self.dock, '无法覆盖文件', str(error))
+                extent = self.route.transform(self.canvas).transformBoundingBox(extent)
+            except QgsCsException:
+                self.panel.hint.setText('无法定位，请检查项目和路线坐标系。')
                 return
+            self.canvas.setExtent(extent)
+            self.canvas.refresh()
 
-        point_layer, segment_layer, distance = self._create_output_layers()
-        result = self._write_layer(point_layer, path, 'rest_points', overwrite_file=True)
-        if result[0] != QgsVectorFileWriter.WriterError.NoError:
-            QMessageBox.critical(self.dock, '保存失败', result[1])
+    def center(self, row, column):
+        try:
+            self.canvas.setCenter(self.route.transform(self.canvas).transform(self.route.point(self.points[row])))
+        except QgsCsException:
+            self.panel.hint.setText('无法定位，请检查项目和路线坐标系。')
             return
-        result = self._write_layer(segment_layer, path, 'route_segment', overwrite_file=False)
-        if result[0] != QgsVectorFileWriter.WriterError.NoError:
-            QMessageBox.critical(self.dock, '保存失败', result[1])
+        self.canvas.refresh()
+
+    def toggle(self):
+        if self.active:
+            self.pause()
+        elif self.route:
+            if not self.points and self.stale():
+                self.list_layers()
+                self.panel.hint.setText('路线发生变化，请确认当前路线后重新开始。')
+                return
+            self.previous = self.canvas.mapTool()
+            self.canvas.setMapTool(self.tool)
+            self.canvas.setFocus()
+
+    def pause(self):
+        if self.active:
+            self.canvas.unsetMapTool(self.tool)
+            if self.previous and not sip.isdeleted(self.previous):
+                self.canvas.setMapTool(self.previous)
+        self.previous = None
+
+    def tool_changed(self, current, old=None):
+        if self.tool in (current, old):
+            self.moving = None
+            self.end_preview()
+
+    def cancel(self):
+        if self.moving is None:
+            self.pause()
+        else:
+            self.moving = None
+            self.end_preview()
+
+    def selection_changed(self):
+        selected = bool(self.panel.table.selectedItems())
+        self.panel.move_point.setEnabled(selected)
+        self.panel.remove.setEnabled(selected)
+        if self.moving is not None and self.moving != self.panel.table.currentRow():
+            self.cancel()
+        self.redraw()
+
+    def redraw(self):
+        if self.panel.isVisible():
+            try:
+                self.overlay.draw(self.route, self.points, self.panel.table.currentRow())
+            except QgsCsException:
+                self.overlay.draw(None, (), -1)
+                self.panel.hint.setText('坐标转换失败，请检查项目和路线坐标系。')
+
+    def update_panel(self):
+        panel = self.panel
+        panel.table.blockSignals(True)
+        panel.show_points(self.points, self.route.unit if self.route else '米')
+        panel.table.blockSignals(False)
+        panel.routes.setEnabled(not self.points)
+        panel.features.setEnabled(not self.points)
+        panel.toggle.setEnabled(bool(self.route))
+        panel.zoom.setEnabled(bool(self.route))
+        panel.save.setEnabled(len(self.points) >= 2)
+        panel.undo.setEnabled(bool(self.history))
+        panel.redo.setEnabled(bool(self.future))
+        panel.clear.setEnabled(bool(self.points))
+        self.selection_changed()
+        self.end_preview()
+
+    def end_preview(self):
+        self.overlay.hide_preview()
+        panel = self.panel
+        count = len(self.points)
+        panel.toggle.setText('暂停布点' if self.active else ('继续布点' if count else '开始布点'))
+        if self.route and count >= 2:
+            panel.caption.setText(f'第 {count - 1} 点 → 第 {count} 点')
+            panel.value.setText(f'{abs(self.points[-1] - self.points[-2]):.2f} {self.route.unit}')
+        else:
+            panel.caption.setText('距上一点' if count else '路线全长')
+            panel.value.setText(f'{self.route.line.length():.2f} {self.route.unit}' if self.route and not count else '—')
+        if not self.route:
+            if not panel.routes.count():
+                hint = '请先加载路线图层。'
+            elif panel.routes.currentIndex() < 0:
+                hint = '请选择要布点的路线图层。'
+            elif panel.features.count():
+                hint = '图层包含多条路线，请从下拉列表中选择。'
+            else:
+                hint = '请选择有效的连续折线，检查图层坐标系。'
+        elif self.active:
+            hint = self.placement_hint()
+        elif count:
+            hint = '已暂停。可编辑点位，或点击“继续布点”。'
+        else:
+            hint = '点击“开始布点”，然后在路线上单击。'
+        panel.hint.setText(hint)
+
+    def placement_hint(self):
+        if self.moving is not None:
+            return f'单击新位置移动第 {self.moving + 1} 点，右键取消。'
+        return f'左键放置第 {len(self.points) + 1} 点 · 右键暂停'
+
+    def snap(self, position):
+        try:
+            return self.route.snap(self.canvas, position, self.panel.tolerance.value())
+        except QgsCsException:
+            return None
+
+    def hover(self, position):
+        measure = self.snap(position)
+        if measure is None:
+            self.end_preview()
             return
+        index = len(self.points) if self.moving is None else self.moving
+        self.panel.hint.setText(self.placement_hint())
+        neighbors = []
+        if index:
+            neighbors.append(self.points[index - 1])
+        if index + 1 < len(self.points):
+            neighbors.append(self.points[index + 1])
+        distances = [f'{abs(measure - other):.2f} {self.route.unit}' for other in neighbors]
+        if distances:
+            self.panel.caption.setText('距上一点' if index else '距下一点')
+            self.panel.value.setText(distances[0])
+            text = '  /  '.join(distances)
+        else:
+            text = f'里程 {measure:.2f} {self.route.unit}'
+        self.overlay.show_preview(self.route, measure, neighbors, f'#{index + 1}   {text}')
 
-        saved_points = QgsVectorLayer('{}|layername=rest_points'.format(path), '休息点', 'ogr')
-        saved_segment = QgsVectorLayer('{}|layername=route_segment'.format(path), '两点间路线片段', 'ogr')
-        if not saved_points.isValid() or not saved_segment.isValid():
-            QMessageBox.critical(self.dock, '加载失败', '文件已写出，但 QGIS 无法重新加载其中的图层。')
+    def place(self, position):
+        measure = self.snap(position)
+        if measure is None:
+            self.end_preview()
+            self.panel.hint.setText('请靠近路线，看到橙色吸附点后再单击。')
             return
-        saved_points.setRenderer(QgsSingleSymbolRenderer(QgsMarkerSymbol.createSimple({
-            'name': 'circle', 'color': '215,48,39,255', 'outline_color': '255,255,255,255',
-            'outline_width': '0.4', 'size': '3',
-        })))
-        saved_segment.setRenderer(QgsSingleSymbolRenderer(QgsLineSymbol.createSimple({
-            'line_color': '23,105,170,255', 'line_width': '0.8',
-        })))
-        QgsProject.instance().addMapLayer(saved_segment)
-        QgsProject.instance().addMapLayer(saved_points)
-        point_count = len(self.placed_points)
-        segment_count = point_count - 1
-        self.reset_placement()
-        self.distance_label.setText('成果已保存，临时标记已清除')
-        self.status_label.setText('已保存并加载成果：{}。可直接开始新一轮布点。'.format(path))
-        QMessageBox.information(self.dock, '保存完成', '共保存 {} 个休息点、{} 段路线片段\n相邻点位距离合计 {:.2f} {}。'.format(
-            point_count, segment_count, distance, self.distance_unit_name,
-        ))
+        if any(abs(measure - other) <= 1e-9 for other in self.points):
+            self.panel.hint.setText('该位置已有休息点，请换一个位置。')
+            return
+        points = list(self.points)
+        index = self.moving
+        if index is None:
+            points.append(measure)
+        else:
+            points[index] = measure
+        self.change(tuple(points))
+        if index is not None:
+            self.panel.table.selectRow(index)
 
-    def _create_output_layers(self):
-        point_layer = QgsVectorLayer('Point?crs={}'.format(self.route_crs.authid()), 'rest_points', 'memory')
-        point_provider = point_layer.dataProvider()
-        point_provider.addAttributes([
-            QgsField('point_no', QMetaType.Type.Int),
-            QgsField('chainage', QMetaType.Type.Double),
-            QgsField('distance_from_prev', QMetaType.Type.Double),
-            QgsField('unit', QMetaType.Type.QString),
-            QgsField('route_layer', QMetaType.Type.QString),
-            QgsField('route_fid', QMetaType.Type.LongLong),
-        ])
-        point_layer.updateFields()
-        distances = [
-            abs(current[1] - previous[1])
-            for previous, current in zip(self.placed_points, self.placed_points[1:])
-        ]
-        distance = sum(distances)
-        point_features = []
-        for index, (point, chainage) in enumerate(self.placed_points, start=1):
-            feature = QgsFeature(point_layer.fields())
-            feature.setGeometry(QgsGeometry.fromPointXY(point))
-            distance_from_previous = distances[index - 2] if index > 1 else None
-            feature.setAttributes([
-                index, chainage, distance_from_previous, self.distance_unit_name,
-                self.route_layer.name(), self.route_feature_id,
-            ])
-            point_features.append(feature)
-        point_provider.addFeatures(point_features)
-        point_layer.updateExtents()
-        point_layer.setRenderer(QgsSingleSymbolRenderer(QgsMarkerSymbol.createSimple({
-            'name': 'circle', 'color': '215,48,39,255', 'outline_color': '255,255,255,255',
-            'outline_width': '0.4', 'size': '3',
-        })))
+    def change(self, points):
+        self.history.append(self.points)
+        self.future.clear()
+        self.points = points
+        self.moving = None
+        self.update_panel()
+        if not points:
+            self.schedule()
 
-        segment_layer = QgsVectorLayer('LineString?crs={}'.format(self.route_crs.authid()), 'route_segment', 'memory')
-        segment_provider = segment_layer.dataProvider()
-        segment_provider.addAttributes([
-            QgsField('segment_no', QMetaType.Type.Int),
-            QgsField('from_point', QMetaType.Type.Int),
-            QgsField('to_point', QMetaType.Type.Int),
-            QgsField('distance', QMetaType.Type.Double),
-            QgsField('unit', QMetaType.Type.QString),
-            QgsField('route_layer', QMetaType.Type.QString),
-            QgsField('route_fid', QMetaType.Type.LongLong),
-            QgsField('from_chain', QMetaType.Type.Double),
-            QgsField('to_chain', QMetaType.Type.Double),
-        ])
-        segment_layer.updateFields()
-        segment_features = []
-        for segment_number, (previous, current) in enumerate(
-            zip(self.placed_points, self.placed_points[1:]), start=1,
-        ):
-            from_chain = previous[1]
-            to_chain = current[1]
-            segment = self.route_line.curveSubstring(min(from_chain, to_chain), max(from_chain, to_chain))
-            feature = QgsFeature(segment_layer.fields())
-            feature.setGeometry(QgsGeometry(segment))
-            feature.setAttributes([
-                segment_number,
-                segment_number,
-                segment_number + 1,
-                abs(to_chain - from_chain),
-                self.distance_unit_name,
-                self.route_layer.name(),
-                self.route_feature_id,
-                from_chain,
-                to_chain,
-            ])
-            segment_features.append(feature)
-        segment_provider.addFeatures(segment_features)
-        segment_layer.updateExtents()
-        return point_layer, segment_layer, distance
+    def move_selected(self):
+        if not self.active:
+            self.toggle()
+        self.moving = self.panel.table.currentRow()
+        self.end_preview()
+        self.canvas.setFocus()
 
-    @staticmethod
-    def _write_layer(layer, path, layer_name, overwrite_file):
-        options = QgsVectorFileWriter.SaveVectorOptions()
-        options.driverName = 'GPKG'
-        options.fileEncoding = 'UTF-8'
-        options.layerName = layer_name
-        options.actionOnExistingFile = (
-            QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
-            if overwrite_file
-            else QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    def delete_selected(self):
+        index = self.panel.table.currentRow()
+        self.change(self.points[:index] + self.points[index + 1:])
+
+    def clear(self):
+        self.change(())
+        if self.stale():
+            self.list_layers()
+            return
+        self.panel.hint.setText('本轮已清空，可点击“撤销”恢复。')
+
+    def undo(self):
+        if self.history:
+            self.moving = None
+            self.future.append(self.points)
+            self.points = self.history.pop()
+            self.update_panel()
+            if not self.points:
+                self.schedule()
+
+    def redo(self):
+        if self.future:
+            self.moving = None
+            self.history.append(self.points)
+            self.points = self.future.pop()
+            self.update_panel()
+
+    def reset(self):
+        self.points = ()
+        self.moving = None
+        self.history.clear()
+        self.future.clear()
+        self.update_panel()
+
+    def save(self):
+        self.end_preview()
+        folder = self.folder or Path(self.project.homePath() or Path.home())
+        name = ''.join(char if char not in '<>:"/\\|?*' else '_' for char in self.route.name)
+        path = folder / f'{name}_休息点.gpkg'
+        number = 2
+        while path.exists():
+            path = folder / f'{name}_休息点_{number}.gpkg'
+            number += 1
+        filename, _ = QFileDialog.getSaveFileName(
+            self.panel, '另存为新文件', str(path), 'GeoPackage (*.gpkg)',
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
-        return QgsVectorFileWriter.writeAsVectorFormatV3(
-            layer,
-            path,
-            QgsProject.instance().transformContext(),
-            options,
-        )
-
-
-class RestPointMapTool(QgsMapTool):
-    def __init__(self, canvas, plugin):
-        super().__init__(canvas)
-        self.plugin = plugin
-        self.setCursor(Qt.CursorShape.CrossCursor)
-
-    def canvasReleaseEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton:
+        if not filename:
             return
-        self.plugin.handle_canvas_click(self.toMapCoordinates(event.pos()))
-
-    def canvasMoveEvent(self, event):
-        self.plugin.handle_canvas_move(self.toMapCoordinates(event.pos()))
+        path = Path(filename if filename.lower().endswith('.gpkg') else filename + '.gpkg')
+        try:
+            save_package(path, self.route, self.points)
+        except (ValueError, OSError, RuntimeError) as error:
+            QMessageBox.warning(self.panel, '保存遇到问题，布点已保留', str(error))
+            return
+        self.folder = path.parent
+        count = len(self.points)
+        self.refresh.stop()
+        self.reset()
+        self.list_layers()
+        self.panel.hint.setText(f'已保存 {count} 个点、{count - 1} 段。可开始下一轮。')
+        self.panel.hint.setToolTip(str(path))

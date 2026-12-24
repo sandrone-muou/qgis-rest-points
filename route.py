@@ -1,0 +1,129 @@
+import os
+import tempfile
+from pathlib import Path
+
+from qgis.PyQt.QtCore import QMetaType
+from qgis.core import (
+    QgsCoordinateTransform, QgsFeature, QgsField, QgsGeometry, QgsLineString,
+    QgsLineSymbol, QgsMarkerSymbol, QgsProject, QgsSingleSymbolRenderer,
+    QgsUnitTypes, QgsVectorFileWriter, QgsVectorLayer,
+)
+
+
+def polyline(geometry):
+    if geometry.isNull() or geometry.isEmpty():
+        return None
+    curve = geometry.constGet()
+    if geometry.isMultipart():
+        if curve.numGeometries() != 1:
+            return None
+        curve = curve.geometryN(0)
+    if isinstance(curve, QgsLineString) and curve.length() > 0:
+        vertices = geometry.asMultiPolyline()[0] if geometry.isMultipart() else geometry.asPolyline()
+        return QgsGeometry.fromPolylineXY(vertices)
+    return None
+
+
+def distance_unit(crs):
+    units = crs.mapUnits()
+    return '米' if units == QgsUnitTypes.DistanceMeters else QgsUnitTypes.toAbbreviatedString(units)
+
+
+class Route:
+    def __init__(self, layer, feature, line):
+        self.key = (layer.id(), feature.id())
+        self.name = layer.name()
+        self.crs = layer.crs()
+        self.line = line
+        self.unit = distance_unit(self.crs)
+
+    def point(self, measure):
+        return self.line.interpolate(measure).asPoint()
+
+    def segment(self, start, end):
+        curve = self.line.constGet().curveSubstring(min(start, end), max(start, end))
+        return QgsGeometry(curve if start <= end else curve.reversed())
+
+    def transform(self, canvas):
+        return QgsCoordinateTransform(self.crs, canvas.mapSettings().destinationCrs(), QgsProject.instance())
+
+    def snap(self, canvas, position, tolerance):
+        transform = self.transform(canvas)
+        location = transform.transform(position, QgsCoordinateTransform.TransformDirection.Reverse)
+        squared, nearest, _, _ = self.line.closestSegmentWithContext(location)
+        if squared < 0:
+            return None
+        mapped = transform.transform(nearest)
+        if mapped.distance(position) > tolerance * canvas.mapUnitsPerPixel():
+            return None
+        measure = self.line.lineLocatePoint(QgsGeometry.fromPointXY(nearest))
+        return measure if measure >= 0 else None
+
+    def output(self, points):
+        types = QMetaType.Type
+        source = [('unit', types.QString), ('route_layer', types.QString), ('route_fid', types.LongLong)]
+        origin = [self.unit, self.name, self.key[1]]
+        stops = QgsVectorLayer('Point', 'rest_points', 'memory')
+        legs = QgsVectorLayer('LineString', 'route_segment', 'memory')
+        for layer, fields in [
+            (stops, [('point_no', types.Int), ('chainage', types.Double), ('distance_from_prev', types.Double), *source]),
+            (legs, [('segment_no', types.Int), ('from_point', types.Int), ('to_point', types.Int),
+                    ('distance', types.Double), *source, ('from_chain', types.Double), ('to_chain', types.Double)]),
+        ]:
+            layer.setCrs(self.crs)
+            layer.dataProvider().addAttributes([QgsField(name, kind) for name, kind in fields])
+            layer.updateFields()
+        for index, current in enumerate(points):
+            gap = None
+            if index:
+                previous = points[index - 1]
+                gap = abs(current - previous)
+                leg = QgsFeature(legs.fields())
+                leg.setGeometry(self.segment(previous, current))
+                leg.setAttributes([index, index, index + 1, gap, *origin, previous, current])
+                if not legs.dataProvider().addFeature(leg):
+                    raise ValueError('生成路线片段失败')
+            stop = QgsFeature(stops.fields())
+            stop.setGeometry(self.line.interpolate(current))
+            stop.setAttributes([index + 1, current, gap, *origin])
+            if not stops.dataProvider().addFeature(stop):
+                raise ValueError('生成休息点失败')
+        return stops, legs
+
+
+def save_package(path, route, points):
+    path = Path(path)
+    if path.exists():
+        raise FileExistsError('文件已存在，请换一个新文件名。')
+    project = QgsProject.instance()
+    writer = QgsVectorFileWriter
+    with tempfile.TemporaryDirectory(dir=str(path.parent)) as folder:
+        draft = Path(folder) / 'result.gpkg'
+        for index, layer in enumerate(route.output(points)):
+            options = writer.SaveVectorOptions()
+            options.driverName = 'GPKG'
+            options.layerName = layer.name()
+            if index:
+                options.actionOnExistingFile = writer.ActionOnExistingFile.CreateOrOverwriteLayer
+            result = writer.writeAsVectorFormatV3(layer, str(draft), project.transformContext(), options)
+            if result[0] != writer.WriterError.NoError:
+                raise OSError(result[1] or '无法写入 GeoPackage')
+        if os.name == 'nt':
+            draft.rename(path)
+        else:
+            os.link(draft, path)
+    stops = QgsVectorLayer(f'{path}|layername=rest_points', f'{path.stem} · 休息点', 'ogr')
+    legs = QgsVectorLayer(f'{path}|layername=route_segment', f'{path.stem} · 相邻路段', 'ogr')
+    if (not stops.isValid() or not legs.isValid() or stops.featureCount() != len(points)
+            or legs.featureCount() != len(points) - 1):
+        raise OSError(f'文件已写出，请检查图层是否完整。\n{path}')
+    stops.setRenderer(QgsSingleSymbolRenderer(QgsMarkerSymbol.createSimple({
+        'name': 'circle', 'color': '#08776a', 'outline_color': 'white', 'outline_width': '0.45', 'size': '3.8',
+    })))
+    legs.setRenderer(QgsSingleSymbolRenderer(QgsLineSymbol.createSimple({
+        'line_color': '#08776a', 'line_width': '0.9',
+    })))
+    added = project.addMapLayers([legs, stops])
+    if len(added) != 2:
+        project.removeMapLayers([layer.id() for layer in added])
+        raise OSError(f'文件已保存，请手动加载。\n{path}')

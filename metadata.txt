@@ -2,11 +2,11 @@
 name=休息点沿线测距
 qgisMinimumVersion=4.0
 description=沿选定路线连续布置多个休息点，实时显示相邻点沿路线距离并保存 GeoPackage 成果。
-version=1.2.2
+version=2.0.0
 author=sandrone-muou
 email=
 about=从项目中的线图层选择一条路线，连续布置多个休息点，移动光标实时预览下一个点与上一个点的沿线距离，并支持撤销选点。插件将点位吸附到路线并导出休息点与相邻点路线片段图层。
 category=Vector
-icon=
+icon=route.svg
 experimental=False
 deprecated=False
