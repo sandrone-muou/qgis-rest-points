@@ -79,6 +79,7 @@ class RestPointDistancePlugin(QObject):
         panel.area_clear.clicked.connect(self.clear_selected_area)
         panel.save.clicked.connect(self.save)
         panel.export.clicked.connect(self.export)
+        panel.discard.clicked.connect(self.discard_changes)
         panel.table.itemSelectionChanged.connect(self.selection_changed)
         panel.table.cellDoubleClicked.connect(self.center)
         panel.visibilityChanged.connect(self.visibility)
@@ -333,6 +334,39 @@ class RestPointDistancePlugin(QObject):
             if current is not None and current.asWkb() != base.asWkb():
                 return True
         return False
+
+    def discard_changes(self):
+        if not self.loaded_source or self.loaded_baseline is None:
+            return
+        if not self.is_dirty():
+            self.panel.hint.setText(text('No unsaved changes to discard.', '没有需要放弃的未保存修改。'))
+            return
+        answer = QMessageBox.question(
+            self.panel,
+            text('Discard changes?', '不保存修改？'),
+            text(
+                'Discard all unsaved edits and restore the plan as it was opened? The saved file will not be changed.',
+                '放弃本次所有未保存的修改，恢复到打开方案时的状态？已保存的文件不会被改动。',
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self.area_active:
+            self.cancel_area()
+        self.pause()
+        points, areas = self.loaded_baseline
+        self.points = points
+        self.areas = clone_areas(areas)
+        self.moving = None
+        self.history.clear()
+        self.future.clear()
+        self.update_panel()
+        self.panel.hint.setText(text(
+            'Discarded unsaved edits. Restored the plan as it was opened; the saved file was not changed.',
+            '已不保存本次修改，恢复到打开方案时的状态；已保存的文件未被改动。',
+        ))
 
     def open_saved_path(self, filename):
         path = Path(filename)
@@ -699,6 +733,8 @@ class RestPointDistancePlugin(QObject):
         panel.save.setEnabled(len(self.points) >= 2)
         panel.export.setEnabled(bool(self.points or self.last_saved))
         panel.export.setText(text('Export last', '导出上轮图纸') if not self.points and self.last_saved else text('Export sheet', '导出图纸'))
+        panel.discard.setVisible(self.loaded_source is not None)
+        panel.discard.setEnabled(self.loaded_source is not None and self.is_dirty())
         panel.undo.setEnabled(bool(self.history))
         panel.redo.setEnabled(bool(self.future))
         panel.clear.setEnabled(bool(self.points))

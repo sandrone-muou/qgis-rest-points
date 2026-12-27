@@ -28,6 +28,9 @@ QPushButton#main { background: #08776a; color: white; border-color: #08776a; fon
 QPushButton#main:hover { background: #065e54; }
 QPushButton#area { background: #e7f6f1; border-color: #83c5b6; color: #0b5149; font-weight: bold; }
 QPushButton#area:hover { background: #d5eee6; border-color: #148478; }
+QPushButton#discard { background: #fff6ec; border-color: #e4ad72; color: #8a4b12; font-weight: bold; }
+QPushButton#discard:hover { background: #ffead4; border-color: #c97f34; }
+QPushButton#discard:disabled { background: #e7eded; color: #788989; border-color: #dae4e4; }
 QPushButton#main:disabled, QPushButton:disabled, QComboBox:disabled { background: #e7eded; color: #788989; border-color: #dae4e4; }
 QPushButton:focus, QComboBox:focus, QSpinBox:focus { border-color: #269f92; }
 QWidget#metric { background: #113f40; border-radius: 10px; }
@@ -186,6 +189,10 @@ class Panel(QDockWidget):
         self.save.setObjectName('main')
         self.export = QPushButton()
         stretch(self.save, self.export)
+        self.discard = QPushButton()
+        self.discard.setObjectName('discard')
+        self.discard.hide()
+        layout.addWidget(self.discard)
         self.translate()
 
     def translate(self):
@@ -254,6 +261,11 @@ class Panel(QDockWidget):
         self.export.setToolTip(text(
             'Export the draft or last saved plan as an A3 PDF or PNG',
             '将本轮方案或最近保存的方案导出为 A3 横版 PDF 或 PNG',
+        ))
+        self.discard.setText(text('Discard changes', '不保存修改'))
+        self.discard.setToolTip(text(
+            'Discard all unsaved edits and restore the plan as it was opened. The saved file is not changed.',
+            '放弃本次所有未保存的修改，恢复到打开方案时的状态；已保存的文件不会被改动。',
         ))
         self.show_empty(has_route=False)
 

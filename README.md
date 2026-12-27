@@ -58,11 +58,13 @@ Plans saved by version 2.3 or later contain the `route_line` layer, so they open
 
 Opening a saved plan while the current draft has unsaved edits asks for confirmation first; cancelling keeps the draft unchanged. A file without the plugin's `rest_points` layer is rejected with an explanatory warning.
 
+While a saved plan is open, a **Discard changes** button appears below **Save GPKG** and **Export sheet**. It stays disabled until you change a point or a stay area. Clicking it asks for confirmation, then discards every unsaved edit and restores the points and stay areas exactly as they were when the plan was opened. The saved GeoPackage is never modified by this action, and the restored plan can be edited again or left unchanged. Use **Clear** if you only want to remove all points while keeping them undoable; **Discard changes** resets the whole plan and clears the undo history.
+
 ## Build and release
 
 Run `python build.py` with Python 3.10+ from the repository root. The installable ZIP is written beside the repository. The internal plugin directory retains its original name for upgrades.
 
-Update `metadata.txt`, test the ZIP in QGIS, then commit and push. Push a matching version tag such as `v2.3.0` to trigger [GitHub Actions](.github/workflows/release.yml). It validates the tag, builds the ZIP, and publishes a GitHub Release with `SHA256SUMS.txt`.
+Update `metadata.txt`, test the ZIP in QGIS, then commit and push. Push a matching version tag such as `v2.3.1` to trigger [GitHub Actions](.github/workflows/release.yml). It validates the tag, builds the ZIP, and publishes a GitHub Release with `SHA256SUMS.txt`.
 
 ## License
 

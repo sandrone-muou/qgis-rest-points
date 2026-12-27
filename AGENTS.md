@@ -33,6 +33,7 @@ The repository has no automated suite or coverage threshold. Test the packaged p
 - Reopen the saved file with **Open saved plan…**. Verify the route line, point chainages and stay areas come back, edits can be made and saved to another new file, and an unmodified reopen is not reported as dirty.
 - Check legacy files without `route_line`: the original project route is used when present, otherwise the route is rebuilt from `route_segment` with a warning, including plans whose points were placed in reverse order.
 - Check an invalid file and cancelling the unsaved-draft confirmation leave the current draft unchanged. Switch languages after opening a plan and confirm the status label, buttons and messages update.
+- While editing a saved plan, change points and stay areas, then cancel and confirm **Discard changes**. Verify the plan returns to the opened state, the dirty marker and undo history clear, the saved file is untouched, and discarding also works after clearing all points or while an outline is in progress.
 
 ## Commits and Pull Requests
 
