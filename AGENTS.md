@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-`__init__.py` exposes `classFactory`. Keep plugin lifecycle, selection, and edit history in `plugin.py`, dock widgets in `panel.py`, and mouse events and map overlays in `canvas.py`. `route.py` handles snapping, distances and GeoPackage export. `stay.py` handles stay-area polygons and area measurement. `drawing.py` renders A3 plans. `route.svg` supplies the toolbar icon. Keep `metadata.txt`, `README.md` and `README.zh-CN.md` consistent.
+`__init__.py` exposes `classFactory`. Keep plugin lifecycle, selection, and edit history in `plugin.py`, dock widgets in `panel.py`, and mouse events and map overlays in `canvas.py`. `route.py` handles snapping, distances and GeoPackage export. `storage.py` loads saved plans back into the plugin. `stay.py` handles stay-area polygons and area measurement. `drawing.py` renders A3 plans. `route.svg` supplies the toolbar icon. Keep `metadata.txt`, `README.md` and `README.zh-CN.md` consistent.
 
 ## Development and Packaging
 
@@ -29,7 +29,10 @@ The repository has no automated suite or coverage threshold. Test the packaged p
 - Select a point and outline its stay area. Check the live preview, the three-vertex minimum, rejection of self-intersecting outlines, vertex backspace, Esc cancel and completion by right-click or Enter.
 - Check that area values use the route CRS, moving a point translates its outline, deleting a point removes it, and undo/redo restores points and outlines together.
 - Check English and Chinese labels, direct PDF and PNG exports, and pagination beyond 22 points.
-- Save to a new file. Verify `rest_points`, `route_segment` and `stay_areas` features, area fields, cleared overlays, and immediate reuse. Cancel a second save and confirm the draft remains editable. Export the last saved plan and confirm the stay-area column appears.
+- Save to a new file. Verify `route_line`, `rest_points`, `route_segment` and `stay_areas` features, area fields, cleared overlays, and immediate reuse. Cancel a second save and confirm the draft remains editable. Export the last saved plan and confirm the stay-area column appears.
+- Reopen the saved file with **Open saved plan…**. Verify the route line, point chainages and stay areas come back, edits can be made and saved to another new file, and an unmodified reopen is not reported as dirty.
+- Check legacy files without `route_line`: the original project route is used when present, otherwise the route is rebuilt from `route_segment` with a warning, including plans whose points were placed in reverse order.
+- Check an invalid file and cancelling the unsaved-draft confirmation leave the current draft unchanged. Switch languages after opening a plan and confirm the status label, buttons and messages update.
 
 ## Commits and Pull Requests
 

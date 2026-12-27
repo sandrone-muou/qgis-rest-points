@@ -33,9 +33,9 @@ def distance_unit(crs):
 
 
 class Route:
-    def __init__(self, layer, feature, line):
+    def __init__(self, layer, feature, line, name=None):
         self.key = (layer.id(), feature.id())
-        self.name = layer.name()
+        self.name = name or layer.name()
         self.crs = layer.crs()
         self.line = line
 
@@ -70,10 +70,15 @@ class Route:
         areas = tuple(areas) + (None,) * max(0, len(points) - len(areas))
         source = [('unit', types.QString), ('route_layer', types.QString), ('route_fid', types.LongLong)]
         origin = [self.unit, self.name, self.key[1]]
+        route_line = QgsVectorLayer('LineString', 'route_line', 'memory')
         stops = QgsVectorLayer('Point', 'rest_points', 'memory')
         legs = QgsVectorLayer('LineString', 'route_segment', 'memory')
         stays = QgsVectorLayer('Polygon', 'stay_areas', 'memory')
         for layer, fields in [
+            (route_line, [
+                ('route_name', types.QString), ('route_length', types.Double),
+                ('unit', types.QString), ('source_layer', types.QString), ('source_fid', types.LongLong),
+            ]),
             (stops, [
                 ('point_no', types.Int), ('chainage', types.Double), ('distance_from_prev', types.Double),
                 ('stay_area', types.Double), ('area_unit', types.QString), ('area_method', types.QString), *source,
@@ -88,6 +93,11 @@ class Route:
             layer.setCrs(self.crs)
             layer.dataProvider().addAttributes([QgsField(name, kind) for name, kind in fields])
             layer.updateFields()
+        outline = QgsFeature(route_line.fields())
+        outline.setGeometry(QgsGeometry(self.line))
+        outline.setAttributes([self.name, self.line.length(), self.unit, self.name, self.key[1]])
+        if not route_line.dataProvider().addFeature(outline):
+            raise ValueError(text('Could not create the route line.', '生成游线失败'))
         for index, current in enumerate(points):
             gap = None
             if index:
@@ -114,7 +124,7 @@ class Route:
             ])
             if not stops.dataProvider().addFeature(stop):
                 raise ValueError(text('Could not create rest point.', '生成休息点失败'))
-        return stops, legs, stays
+        return route_line, stops, legs, stays
 
 
 def save_package(path, route, points, areas=()):
@@ -138,14 +148,19 @@ def save_package(path, route, points, areas=()):
             draft.rename(path)
         else:
             os.link(draft, path)
+    outline = QgsVectorLayer(f'{path}|layername=route_line', f'{path.stem} · ' + text('Route', '游线'), 'ogr')
     stops = QgsVectorLayer(f'{path}|layername=rest_points', f'{path.stem} · ' + text('Rest points', '休息点'), 'ogr')
     legs = QgsVectorLayer(f'{path}|layername=route_segment', f'{path.stem} · ' + text('Segments', '相邻路段'), 'ogr')
     stays = QgsVectorLayer(f'{path}|layername=stay_areas', f'{path.stem} · ' + text('Stay areas', '可逗留范围'), 'ogr')
     area_count = sum(area is not None for area in areas)
-    if (not stops.isValid() or not legs.isValid() or stops.featureCount() != len(points)
+    if (not outline.isValid() or outline.featureCount() != 1
+            or not stops.isValid() or not legs.isValid() or stops.featureCount() != len(points)
             or legs.featureCount() != len(points) - 1 or not stays.isValid()
             or stays.featureCount() != area_count):
         raise OSError(text('Check the exported layers.', '文件已写出，请检查图层是否完整。') + f'\n{path}')
+    outline.setRenderer(QgsSingleSymbolRenderer(QgsLineSymbol.createSimple({
+        'line_color': '#466868', 'line_width': '1.2',
+    })))
     stops.setRenderer(QgsSingleSymbolRenderer(QgsMarkerSymbol.createSimple({
         'name': 'circle', 'color': '#08776a', 'outline_color': 'white', 'outline_width': '0.45', 'size': '3.8',
     })))
@@ -156,7 +171,7 @@ def save_package(path, route, points, areas=()):
         'color': '8,119,106,60', 'outline_color': '#08776a',
         'outline_width': '0.5', 'outline_style': 'solid',
     })))
-    added = project.addMapLayers([stays, legs, stops])
-    if len(added) != 3:
+    added = project.addMapLayers([outline, stays, legs, stops])
+    if len(added) != 4:
         project.removeMapLayers([layer.id() for layer in added])
         raise OSError(text('Saved. Load the file manually.', '文件已保存，请手动加载。') + f'\n{path}')

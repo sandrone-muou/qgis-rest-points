@@ -18,6 +18,7 @@ from .stay import (
     area_measure, clone_areas, format_area, polygon_geometry, translate_area,
     valid_area_polygon,
 )
+from .storage import ROUTE_FIELDS, load_plan
 
 
 class RestPointDistancePlugin(QObject):
@@ -38,6 +39,10 @@ class RestPointDistancePlugin(QObject):
         self.draft_area_text = '—'
         self.folder = None
         self.last_saved = None
+        self.loaded_source = None
+        self.loaded_layer_id = None
+        self.loaded_baseline = None
+        self.owned_layers = set()
         self.previous = None
         self.layers = {}
         self.connections = []
@@ -69,6 +74,7 @@ class RestPointDistancePlugin(QObject):
         panel.clear.clicked.connect(self.clear)
         panel.move_point.clicked.connect(self.move_selected)
         panel.remove.clicked.connect(self.delete_selected)
+        panel.open_saved.clicked.connect(self.open_saved)
         panel.area_button.clicked.connect(self.start_area)
         panel.area_clear.clicked.connect(self.clear_selected_area)
         panel.save.clicked.connect(self.save)
@@ -167,6 +173,10 @@ class RestPointDistancePlugin(QObject):
         self.pause()
         self.last_saved = None
         self.route = None
+        self.loaded_source = None
+        self.loaded_layer_id = None
+        self.loaded_baseline = None
+        self.owned_layers.clear()
         self.reset()
         self.schedule()
 
@@ -187,7 +197,10 @@ class RestPointDistancePlugin(QObject):
                 continue
             if layer.geometryType() != Qgis.GeometryType.Line:
                 continue
-            if {'segment_no', 'from_point', 'to_point', 'from_chain', 'to_chain'}.issubset(layer.fields().names()):
+            names = set(layer.fields().names())
+            if {'segment_no', 'from_point', 'to_point', 'from_chain', 'to_chain'}.issubset(names):
+                continue
+            if set(ROUTE_FIELDS).issubset(names) and (not self.route or self.route.key[0] != layer.id()):
                 continue
             layers[layer.id()] = layer
             if layer.id() not in self.layers:
@@ -197,7 +210,11 @@ class RestPointDistancePlugin(QObject):
         for key in self.layers.keys() - layers.keys():
             self.watch(self.layers[key], False)
         self.layers = layers
-        index = choices.findData(before) if before else -1
+        index = -1
+        if self.route and self.route.key[0] in layers:
+            index = choices.findData(self.route.key[0])
+        if index < 0 and before:
+            index = choices.findData(before)
         active = self.iface.activeLayer()
         if index < 0 and active:
             index = choices.findData(active.id())
@@ -249,20 +266,120 @@ class RestPointDistancePlugin(QObject):
             self.pause()
             self.history.clear()
             self.future.clear()
+            self.detach_loaded()
         self.route = current
         self.update_panel()
 
+    def detach_loaded(self):
+        layer_id = self.loaded_layer_id
+        self.loaded_layer_id = None
+        self.loaded_source = None
+        self.loaded_baseline = None
+        if layer_id and layer_id in self.owned_layers:
+            self.owned_layers.discard(layer_id)
+            if self.project.mapLayer(layer_id) is not None:
+                self.project.removeMapLayer(layer_id)
+
     def zoom(self):
-        if self.route:
-            extent = self.route.line.boundingBox()
-            extent.grow(max(extent.width(), extent.height()) * 0.08)
-            try:
-                extent = self.route.transform(self.canvas).transformBoundingBox(extent)
-            except QgsCsException:
-                self.panel.hint.setText(text('Check the project and route CRS.', '无法定位，请检查项目和路线坐标系。'))
-                return
-            self.canvas.setExtent(extent)
-            self.canvas.refresh()
+        if not self.route:
+            return
+        extent = self.route.line.boundingBox()
+        for area in self.areas:
+            if area is not None and not area.isNull() and not area.isEmpty():
+                extent.combineExtentWith(area.boundingBox())
+        extent.grow(max(extent.width(), extent.height()) * 0.08)
+        try:
+            extent = self.route.transform(self.canvas).transformBoundingBox(extent)
+        except QgsCsException:
+            self.panel.hint.setText(text('Check the project and route CRS.', '无法定位，请检查项目和路线坐标系。'))
+            return
+        self.canvas.setExtent(extent)
+        self.canvas.refresh()
+
+    def open_saved(self):
+        default = self.folder or Path(self.project.homePath() or Path.home())
+        filename, _ = QFileDialog.getOpenFileName(
+            self.panel, text('Open saved plan', '打开已保存方案'), str(default), 'GeoPackage (*.gpkg)',
+        )
+        if filename:
+            self.open_saved_path(Path(filename))
+
+    def confirm_replace(self):
+        if not self.is_dirty():
+            return True
+        answer = QMessageBox.question(
+            self.panel,
+            text('Replace current draft?', '替换当前草稿？'),
+            text(
+                'The current draft has unsaved rest points. Opening a saved plan replaces it. Continue?',
+                '当前草稿中有尚未保存的休息点，打开已保存方案会替换当前内容。是否继续？',
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def is_dirty(self):
+        if not self.loaded_source:
+            return bool(self.points)
+        if self.loaded_baseline is None:
+            return True
+        points, areas = self.loaded_baseline
+        if self.points != points or len(self.areas) != len(areas):
+            return True
+        for current, base in zip(self.areas, areas):
+            if (current is None) != (base is None):
+                return True
+            if current is not None and current.asWkb() != base.asWkb():
+                return True
+        return False
+
+    def open_saved_path(self, filename):
+        path = Path(filename)
+        if not self.confirm_replace():
+            return False
+        if self.area_active:
+            self.cancel_area()
+        try:
+            plan = load_plan(path)
+        except (OSError, ValueError, RuntimeError) as error:
+            QMessageBox.warning(self.panel, text('Open failed', '打开失败'), str(error))
+            return False
+        self.pause()
+        old_layer_id = self.loaded_layer_id
+        self.route = plan.route
+        self.points = plan.points
+        self.areas = plan.areas
+        self.moving = None
+        self.history.clear()
+        self.future.clear()
+        self.last_saved = None
+        self.loaded_source = plan.source
+        route_layer_id = plan.route.key[0]
+        if plan.added_layer is not None:
+            self.owned_layers.add(route_layer_id)
+        self.loaded_layer_id = route_layer_id if route_layer_id in self.owned_layers else None
+        self.loaded_baseline = (self.points, clone_areas(self.areas))
+        self.folder = plan.source.parent
+        if old_layer_id and old_layer_id != route_layer_id and old_layer_id in self.owned_layers:
+            self.owned_layers.discard(old_layer_id)
+            if self.project.mapLayer(old_layer_id) is not None:
+                self.project.removeMapLayer(old_layer_id)
+        self.update_panel()
+        self.zoom()
+        if self.points:
+            self.panel.table.selectRow(0)
+        count = len(self.points)
+        area_count = sum(area is not None for area in self.areas)
+        message = text(
+            f'Opened saved plan · {count} rest points · {area_count} stay areas. Edit, then Save GPKG to a new file.',
+            f'已打开保存的方案 · {count} 个休息点 · {area_count} 个可逗留范围。编辑后可另存为新文件。',
+        )
+        if plan.warnings:
+            message += ' ' + plan.warnings[0]
+        self.panel.hint.setText(message)
+        self.panel.hint.setToolTip('\n'.join(plan.warnings) if plan.warnings else str(path))
+        return True
 
     def center(self, row, column):
         try:
@@ -566,9 +683,15 @@ class RestPointDistancePlugin(QObject):
         panel.table.blockSignals(True)
         panel.show_points(
             self.points, self.route.unit if self.route else text('m', '米'),
-            area_labels, selected_row,
+            area_labels, selected_row, has_route=self.route is not None,
         )
         panel.table.blockSignals(False)
+        panel.set_plan_status(
+            self.loaded_source.name if self.loaded_source else None,
+            self.route.name if self.route else None,
+            modified=self.is_dirty() if self.loaded_source else False,
+        )
+        panel.plan_label.setToolTip(str(self.loaded_source) if self.loaded_source else '')
         panel.routes.setEnabled(not self.points)
         panel.features.setEnabled(not self.points)
         panel.toggle.setEnabled(bool(self.route))
@@ -602,7 +725,7 @@ class RestPointDistancePlugin(QObject):
             panel.value.setText(f'{self.route.line.length():.2f} {self.route.unit}' if self.route and not count else '—')
         if not self.route:
             if not panel.routes.count():
-                hint = text('Load a route layer to start.', '请先加载路线图层。')
+                hint = text('Load a route layer in QGIS, or open a saved plan.', '请加载路线图层，或打开已保存方案。')
             elif panel.routes.currentIndex() < 0:
                 hint = text('Choose a route layer.', '请选择要布点的路线图层。')
             elif panel.features.count():
@@ -810,11 +933,20 @@ class RestPointDistancePlugin(QObject):
         count = len(self.points)
         area_count = sum(area is not None for area in self.areas)
         self.last_saved = (self.route, self.points, clone_areas(self.areas))
+        old_layer_id = self.loaded_layer_id
+        self.loaded_layer_id = None
+        self.loaded_source = None
+        self.loaded_baseline = None
+        if old_layer_id and old_layer_id in self.owned_layers:
+            self.owned_layers.discard(old_layer_id)
+        if old_layer_id and self.project.mapLayer(old_layer_id) is not None:
+            self.route = None
+            self.project.removeMapLayer(old_layer_id)
         self.refresh.stop()
         self.reset()
         self.list_layers()
         self.panel.hint.setText(text(
-            f'Saved {count} points, {count - 1} segments and {area_count} stay areas. Start the next round.',
-            f'已保存 {count} 个点、{count - 1} 段、{area_count} 个可逗留范围。可开始下一轮。',
+            f'Saved {count} points, {count - 1} segments, {area_count} stay areas and the route line. Use Open saved plan to revise it.',
+            f'已保存 {count} 个点、{count - 1} 段、{area_count} 个可逗留范围及游线。如需修改，可点“打开已保存方案”。',
         ))
         self.panel.hint.setToolTip(str(path))
