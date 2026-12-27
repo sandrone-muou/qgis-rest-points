@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-`__init__.py` exposes `classFactory`. Keep plugin lifecycle, selection, and edit history in `plugin.py`, dock widgets in `panel.py`, and mouse events and map overlays in `canvas.py`. `route.py` handles snapping, distances and GeoPackage export. `drawing.py` renders A3 plans. `route.svg` supplies the toolbar icon. Keep `metadata.txt`, `README.md` and `README.zh-CN.md` consistent.
+`__init__.py` exposes `classFactory`. Keep plugin lifecycle, selection, and edit history in `plugin.py`, dock widgets in `panel.py`, and mouse events and map overlays in `canvas.py`. `route.py` handles snapping, distances and GeoPackage export. `stay.py` handles stay-area polygons and area measurement. `drawing.py` renders A3 plans. `route.svg` supplies the toolbar icon. Keep `metadata.txt`, `README.md` and `README.zh-CN.md` consistent.
 
 ## Development and Packaging
 
@@ -26,8 +26,10 @@ Use four spaces, `PascalCase` classes, `snake_case` functions and variables, and
 The repository has no automated suite or coverage threshold. Test the packaged plugin in QGIS. For scripted interaction checks, use `qgis.PyQt.QtTest.QTest` to send events to the canvas viewport so tests exercise the mouse handlers.
 
 - Place four points on a bent route. Check live distances, reverse placement, moving a middle point, undo, and redo.
+- Select a point and outline its stay area. Check the live preview, the three-vertex minimum, rejection of self-intersecting outlines, vertex backspace, Esc cancel and completion by right-click or Enter.
+- Check that area values use the route CRS, moving a point translates its outline, deleting a point removes it, and undo/redo restores points and outlines together.
 - Check English and Chinese labels, direct PDF and PNG exports, and pagination beyond 22 points.
-- Save to a new file. Verify four `rest_points` and three `route_segment` features, cleared overlays, and immediate reuse. Cancel a second save and confirm the draft remains editable.
+- Save to a new file. Verify `rest_points`, `route_segment` and `stay_areas` features, area fields, cleared overlays, and immediate reuse. Cancel a second save and confirm the draft remains editable. Export the last saved plan and confirm the stay-area column appears.
 
 ## Commits and Pull Requests
 

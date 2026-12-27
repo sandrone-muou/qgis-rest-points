@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent
 PLUGIN = 'QGIS_休息点沿线测距'
 FILES = (
     '__init__.py', 'plugin.py', 'panel.py', 'route.py', 'canvas.py', 'drawing.py', 'language.py',
-    'metadata.txt', 'route.svg', 'LICENSE', 'README.md', 'README.zh-CN.md',
+    'stay.py', 'metadata.txt', 'route.svg', 'LICENSE', 'README.md', 'README.zh-CN.md',
 )
 
 

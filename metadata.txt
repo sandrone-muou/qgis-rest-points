@@ -1,11 +1,11 @@
 [general]
 name=Rest Points | 休息点沿线测距
 qgisMinimumVersion=4.0
-description=Place rest points along a route and export A3 plans or GeoPackages. 沿线布点、测距并导出图纸。
-version=2.1.0
+description=Place rest points along a route, outline their stay areas, and export A3 plans or GeoPackages. 沿线布点、测距，圈画可逗留面积并导出图纸。
+version=2.2.0
 author=sandrone-muou
 email=
-about=Preview route distances, edit numbered points and export PDF or PNG sheets. 支持实时预览间距、编辑编号点位、导出 PDF 或 PNG 图纸。
+about=Preview route distances, edit numbered points, outline stay areas with automatic area measurement, and export PDF, PNG or GeoPackage. 支持实时预览间距、编辑编号点位、手动圈画并自动计算可逗留面积，导出 PDF、PNG 或 GeoPackage。
 repository=https://github.com/sandrone-muou/qgis-rest-points
 tracker=https://github.com/sandrone-muou/qgis-rest-points/issues
 homepage=https://github.com/sandrone-muou/qgis-rest-points

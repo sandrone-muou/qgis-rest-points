@@ -4,13 +4,20 @@ from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, QEvent, QObject, QTimer
 from qgis.PyQt.QtGui import QAction, QIcon
 from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox
-from qgis.core import Qgis, QgsCsException, QgsFeatureRequest, QgsProject, QgsVectorLayer, QgsWkbTypes
+from qgis.core import (
+    Qgis, QgsCoordinateTransform, QgsCsException, QgsFeatureRequest, QgsGeometry, QgsPointXY,
+    QgsProject, QgsVectorLayer, QgsWkbTypes,
+)
 
-from .canvas import Overlays, PlacementTool
+from .canvas import Overlays, PlacementTool, StayAreaTool
 from .drawing import export_sheets
 from .language import set_language, text
 from .panel import Panel
 from .route import Route, distance_unit, polyline, save_package
+from .stay import (
+    area_measure, clone_areas, format_area, polygon_geometry, translate_area,
+    valid_area_polygon,
+)
 
 
 class RestPointDistancePlugin(QObject):
@@ -21,9 +28,14 @@ class RestPointDistancePlugin(QObject):
         self.project = QgsProject.instance()
         self.route = None
         self.points = ()
+        self.areas = ()
         self.history = []
         self.future = []
         self.moving = None
+        self.area_target = None
+        self.area_vertices = []
+        self.area_cursor = None
+        self.draft_area_text = '—'
         self.folder = None
         self.last_saved = None
         self.previous = None
@@ -45,6 +57,7 @@ class RestPointDistancePlugin(QObject):
         panel.hide()
         panel.language.currentIndexChanged.connect(self.change_language)
         self.tool = PlacementTool(self)
+        self.area_tool = StayAreaTool(self)
         self.overlay = Overlays(self.canvas)
         self.canvas.viewport().installEventFilter(self)
         panel.routes.activated.connect(self.list_features)
@@ -56,6 +69,8 @@ class RestPointDistancePlugin(QObject):
         panel.clear.clicked.connect(self.clear)
         panel.move_point.clicked.connect(self.move_selected)
         panel.remove.clicked.connect(self.delete_selected)
+        panel.area_button.clicked.connect(self.start_area)
+        panel.area_clear.clicked.connect(self.clear_selected_area)
         panel.save.clicked.connect(self.save)
         panel.export.clicked.connect(self.export)
         panel.table.itemSelectionChanged.connect(self.selection_changed)
@@ -81,6 +96,7 @@ class RestPointDistancePlugin(QObject):
         self.pause()
         self.overlay.dispose()
         self.tool.deleteLater()
+        self.area_tool.deleteLater()
         self.iface.removeDockWidget(self.panel)
         self.panel.deleteLater()
         self.iface.removeToolBarIcon(self.action)
@@ -119,6 +135,10 @@ class RestPointDistancePlugin(QObject):
     @property
     def active(self):
         return self.canvas.mapTool() is self.tool
+
+    @property
+    def area_active(self):
+        return self.canvas.mapTool() is self.area_tool
 
     def schedule(self, *args):
         if self.panel.isVisible():
@@ -253,7 +273,9 @@ class RestPointDistancePlugin(QObject):
         self.canvas.refresh()
 
     def toggle(self):
-        if self.active:
+        if self.area_active:
+            self.cancel_area()
+        elif self.active:
             self.pause()
         elif self.route:
             if not self.points and self.stale():
@@ -265,16 +287,217 @@ class RestPointDistancePlugin(QObject):
             self.canvas.setFocus()
 
     def pause(self):
+        if self.area_active:
+            self.cancel_area()
         if self.active:
             self.canvas.unsetMapTool(self.tool)
-            if self.previous and not sip.isdeleted(self.previous):
+            if self.previous and not sip.isdeleted(self.previous) and self.previous not in (self.tool, self.area_tool):
                 self.canvas.setMapTool(self.previous)
         self.previous = None
+
+    def restore_previous_tool(self):
+        if not self.area_active:
+            return
+        restore = self.previous
+        if restore and not sip.isdeleted(restore) and restore is not self.area_tool:
+            self.canvas.setMapTool(restore)
+        else:
+            self.canvas.unsetMapTool(self.area_tool)
+        if self.canvas.mapTool() is not self.tool:
+            self.previous = None
+
+    def drop_area_draft(self):
+        self.area_vertices = []
+        self.area_cursor = None
+        self.area_target = None
+        self.draft_area_text = '—'
+        self.overlay.hide_area_draft()
+
+    def area_hint(self):
+        if self.area_target is None:
+            return ''
+        count = len(self.area_vertices)
+        number = self.area_target + 1
+        if count < 3:
+            return text(
+                f'Point {number}: click to add boundary vertices ({count}, at least 3). Right-click or Enter to finish, Backspace to undo a vertex, Esc to cancel.',
+                f'为第 {number} 点圈画：左键添加边界点（已有 {count} 个，至少 3 个）。右键或回车完成，退格撤回一点，Esc 取消。',
+            )
+        return text(
+            f'Point {number}: {count} boundary vertices. Right-click or Enter to finish, Backspace to undo a vertex, Esc to cancel.',
+            f'为第 {number} 点圈画：已有 {count} 个边界点。右键或回车完成，退格撤回一点，Esc 取消。',
+        )
+
+    def area_point(self, position):
+        return self.route.transform(self.canvas).transform(
+            position, QgsCoordinateTransform.TransformDirection.Reverse,
+        )
+
+    def start_area(self):
+        if not self.route:
+            return
+        row = self.panel.table.currentRow()
+        if row < 0 or row >= len(self.points):
+            self.panel.hint.setText(text('Select a rest point first.', '请先选中一个休息点。'))
+            return
+        if self.area_active and self.area_target == row:
+            self.cancel_area()
+            return
+        if self.area_active:
+            self.drop_area_draft()
+        current = self.canvas.mapTool()
+        if current is not self.area_tool:
+            if current is self.tool:
+                if not self.previous:
+                    self.previous = self.tool
+            else:
+                self.previous = current
+            self.canvas.setMapTool(self.area_tool)
+        self.area_target = row
+        self.area_vertices = []
+        self.area_cursor = None
+        self.draft_area_text = '—'
+        self.end_preview()
+        self.redraw()
+        self.canvas.setFocus()
+
+    def cancel_area(self):
+        if not self.area_active and self.area_target is None:
+            return
+        self.drop_area_draft()
+        self.restore_previous_tool()
+        self.end_preview()
+        self.redraw()
+
+    def preview_area(self, position):
+        if not self.area_active or self.route is None or self.area_target is None:
+            return
+        try:
+            vertex = self.area_point(position)
+        except QgsCsException:
+            return
+        self.area_cursor = QgsPointXY(vertex)
+        self.refresh_area_draft()
+
+    def draft_polygon(self):
+        vertices = list(self.area_vertices)
+        if self.area_cursor is not None and (not vertices or self.area_cursor != vertices[-1]):
+            vertices.append(self.area_cursor)
+        if len(vertices) < 3:
+            return None, 'few'
+        geometry = polygon_geometry(vertices)
+        if not valid_area_polygon(geometry):
+            return None, 'invalid'
+        return geometry, 'ok'
+
+    def refresh_area_draft(self):
+        if not self.area_active or self.route is None or self.area_target is None:
+            return
+        geometry, state = self.draft_polygon()
+        if state == 'ok':
+            measured = area_measure(geometry, self.route.crs)
+            tip = format_area(measured[0], measured[1]) if measured else '—'
+            self.draft_area_text = tip
+        elif state == 'invalid':
+            tip = text('Boundary crosses itself', '边界不能自相交')
+            self.draft_area_text = tip
+        else:
+            tip = text(
+                f'Boundary vertices: {len(self.area_vertices)}',
+                f'已添加边界点：{len(self.area_vertices)}',
+            )
+            self.draft_area_text = '—'
+        self.overlay.show_area_draft(self.route, self.area_vertices, self.area_cursor, tip)
+        self.panel.caption.setText(text('Draft stay area', '草稿可逗留面积'))
+        self.panel.value.setText(self.draft_area_text)
+        self.panel.hint.setText(self.area_hint())
+
+    def add_area_vertex(self, position):
+        if not self.area_active or self.route is None or self.area_target is None:
+            return
+        try:
+            vertex = QgsPointXY(self.area_point(position))
+        except QgsCsException:
+            return
+        transform = self.route.transform(self.canvas)
+        pixel_tolerance = self.canvas.mapUnitsPerPixel()
+        if self.area_vertices:
+            last = transform.transform(self.area_vertices[-1])
+            if last.distance(position) <= 3 * pixel_tolerance:
+                return
+        if len(self.area_vertices) >= 3:
+            first = transform.transform(self.area_vertices[0])
+            if first.distance(position) <= 12 * pixel_tolerance:
+                self.finish_area()
+                return
+        self.area_vertices.append(vertex)
+        self.area_cursor = vertex
+        self.refresh_area_draft()
+
+    def undo_area_vertex(self):
+        if not self.area_active or self.area_target is None:
+            return
+        if self.area_vertices:
+            self.area_vertices.pop()
+        self.refresh_area_draft()
+
+    def finish_area(self):
+        if not self.area_active or self.route is None or self.area_target is None:
+            return
+        target = self.area_target
+        number = target + 1
+        if len(self.area_vertices) < 3:
+            self.panel.hint.setText(text(
+                'Add at least 3 boundary vertices before finishing.',
+                '至少添加 3 个边界点后再完成圈画。',
+            ))
+            return
+        geometry = polygon_geometry(self.area_vertices)
+        if not valid_area_polygon(geometry):
+            self.refresh_area_draft()
+            self.panel.hint.setText(text(
+                'The outline crosses itself. Undo a vertex or keep drawing.',
+                '边界发生自相交，请退格撤回一点或继续调整。',
+            ))
+            return
+        measured = area_measure(geometry, self.route.crs)
+        areas = list(self.areas) + [None] * max(0, len(self.points) - len(self.areas))
+        areas[target] = QgsGeometry(geometry)
+        self.drop_area_draft()
+        self.restore_previous_tool()
+        self.change(self.points, tuple(areas))
+        if target < self.panel.table.rowCount():
+            self.panel.table.selectRow(target)
+        if measured is not None:
+            summary = format_area(measured[0], measured[1])
+            self.panel.hint.setText(text(
+                f'Point {number} · Stay area {summary}',
+                f'第 {number} 点 · 可逗留面积 {summary}',
+            ))
+
+    def clear_selected_area(self):
+        row = self.panel.table.currentRow()
+        if row < 0 or row >= len(self.points) or row >= len(self.areas) or self.areas[row] is None:
+            return
+        if self.area_active:
+            self.cancel_area()
+        areas = list(self.areas)
+        areas[row] = None
+        self.change(self.points, tuple(areas))
+        self.panel.hint.setText(text(
+            'Stay area cleared. Click Undo to restore.',
+            '已清除可逗留范围，可点击“撤销”恢复。',
+        ))
 
     def tool_changed(self, current, old=None):
         if self.tool in (current, old):
             self.moving = None
             self.end_preview()
+        if self.area_tool in (current, old):
+            if old is self.area_tool and current is not self.area_tool:
+                self.drop_area_draft()
+            self.end_preview()
+            self.redraw()
 
     def cancel(self):
         if self.moving is None:
@@ -284,25 +507,67 @@ class RestPointDistancePlugin(QObject):
             self.end_preview()
 
     def selection_changed(self):
-        selected = bool(self.panel.table.selectedItems())
+        row = self.panel.table.currentRow()
+        selected = row >= 0 and row < len(self.points)
         self.panel.move_point.setEnabled(selected)
         self.panel.remove.setEnabled(selected)
-        if self.moving is not None and self.moving != self.panel.table.currentRow():
+        self.panel.area_button.setEnabled(selected and self.route is not None)
+        self.panel.area_clear.setEnabled(selected and row < len(self.areas) and self.areas[row] is not None)
+        drawing = self.area_active and self.area_target == row
+        self.panel.area_button.setText(text('Cancel outline', '取消圈画') if drawing else text('Draw stay area', '圈画可逗留范围'))
+        if selected and self.route:
+            area = self.areas[row] if row < len(self.areas) else None
+            measured = area_measure(area, self.route.crs) if area is not None else None
+            if measured is not None:
+                self.panel.area_label.setText(text(
+                    f'Point {row + 1} · Stay area {format_area(measured[0], measured[1])}',
+                    f'第 {row + 1} 点 · 可逗留面积 {format_area(measured[0], measured[1])}',
+                ))
+            else:
+                self.panel.area_label.setText(text(
+                    f'Point {row + 1} · No stay area yet',
+                    f'第 {row + 1} 点 · 暂无可逗留面积',
+                ))
+        else:
+            self.panel.area_label.setText(text(
+                'Select a point to outline and measure its stay area.',
+                '选中休息点后，可圈画并自动计算可逗留面积。',
+            ))
+        if self.moving is not None and self.moving != row:
             self.cancel()
+        if self.area_active and self.area_target is not None and self.area_target != row:
+            self.cancel_area()
+            return
         self.redraw()
 
     def redraw(self):
         if self.panel.isVisible():
             try:
-                self.overlay.draw(self.route, self.points, self.panel.table.currentRow())
+                self.overlay.draw(self.route, self.points, self.panel.table.currentRow(), self.areas, self.area_target)
+                if self.area_active and self.area_target is not None:
+                    self.refresh_area_draft()
             except QgsCsException:
                 self.overlay.draw(None, (), -1)
                 self.panel.hint.setText(text('Check the project and route CRS.', '坐标转换失败，请检查项目和路线坐标系。'))
 
     def update_panel(self):
         panel = self.panel
+        selected_row = panel.table.currentRow()
+        area_labels = ['—'] * len(self.points)
+        if self.route:
+            for index, area in enumerate(self.areas):
+                if index >= len(self.points):
+                    break
+                if area is None:
+                    continue
+                measured = area_measure(area, self.route.crs)
+                if measured is not None:
+                    area_labels[index] = format_area(measured[0], measured[1])
         panel.table.blockSignals(True)
-        panel.show_points(self.points, self.route.unit if self.route else text('m', '米'))
+        panel.show_points(
+            self.points, self.route.unit if self.route else text('m', '米'),
+            area_labels, selected_row,
+        )
         panel.table.blockSignals(False)
         panel.routes.setEnabled(not self.points)
         panel.features.setEnabled(not self.points)
@@ -321,6 +586,12 @@ class RestPointDistancePlugin(QObject):
         self.overlay.hide_preview()
         panel = self.panel
         count = len(self.points)
+        if self.area_active:
+            panel.toggle.setText(text('Cancel outline', '取消圈画'))
+            panel.caption.setText(text('Draft stay area', '草稿可逗留面积'))
+            panel.value.setText(self.draft_area_text or '—')
+            panel.hint.setText(self.area_hint())
+            return
         idle = text('Resume', '继续布点') if count else text('Start placing points', '开始布点')
         panel.toggle.setText(text('Pause', '暂停布点') if self.active else idle)
         if self.route and count >= 2:
@@ -388,25 +659,42 @@ class RestPointDistancePlugin(QObject):
             self.panel.hint.setText(text('Point already placed here. Choose another spot.', '该位置已有休息点，请换一个位置。'))
             return
         points = list(self.points)
+        areas = list(self.areas) + [None] * max(0, len(self.points) - len(self.areas))
         index = self.moving
         if index is None:
             points.append(measure)
+            areas.append(None)
         else:
+            previous = points[index]
             points[index] = measure
-        self.change(tuple(points))
+            if index < len(areas) and areas[index] is not None:
+                start = self.route.point(previous)
+                end = self.route.point(measure)
+                areas[index] = translate_area(areas[index], QgsPointXY(end.x() - start.x(), end.y() - start.y()))
+        self.change(tuple(points), tuple(areas))
         if index is not None:
             self.panel.table.selectRow(index)
+        else:
+            self.panel.table.selectRow(len(self.points) - 1)
 
-    def change(self, points):
-        self.history.append(self.points)
+    def change(self, points, areas=None):
+        points = tuple(points)
+        if areas is None:
+            areas = tuple(self.areas) + (None,) * max(0, len(points) - len(self.areas))
+        areas = tuple(areas) + (None,) * max(0, len(points) - len(areas))
+        areas = areas[:len(points)]
+        self.history.append((self.points, clone_areas(self.areas)))
         self.future.clear()
         self.points = points
+        self.areas = areas
         self.moving = None
         self.update_panel()
         if not points:
             self.schedule()
 
     def move_selected(self):
+        if self.area_active:
+            self.cancel_area()
         if not self.active:
             self.toggle()
         self.moving = self.panel.table.currentRow()
@@ -414,11 +702,15 @@ class RestPointDistancePlugin(QObject):
         self.canvas.setFocus()
 
     def delete_selected(self):
+        if self.area_active:
+            self.cancel_area()
         index = self.panel.table.currentRow()
-        self.change(self.points[:index] + self.points[index + 1:])
+        self.change(self.points[:index] + self.points[index + 1:], self.areas[:index] + self.areas[index + 1:])
 
     def clear(self):
-        self.change(())
+        if self.area_active:
+            self.cancel_area()
+        self.change((), ())
         if self.stale():
             self.list_layers()
             return
@@ -426,22 +718,29 @@ class RestPointDistancePlugin(QObject):
 
     def undo(self):
         if self.history:
+            if self.area_active:
+                self.cancel_area()
             self.moving = None
-            self.future.append(self.points)
-            self.points = self.history.pop()
+            self.future.append((self.points, clone_areas(self.areas)))
+            self.points, self.areas = self.history.pop()
             self.update_panel()
             if not self.points:
                 self.schedule()
 
     def redo(self):
         if self.future:
+            if self.area_active:
+                self.cancel_area()
             self.moving = None
-            self.history.append(self.points)
-            self.points = self.future.pop()
+            self.history.append((self.points, clone_areas(self.areas)))
+            self.points, self.areas = self.future.pop()
             self.update_panel()
 
     def reset(self):
+        if self.area_active or self.area_target is not None:
+            self.cancel_area()
         self.points = ()
+        self.areas = ()
         self.moving = None
         self.history.clear()
         self.future.clear()
@@ -459,7 +758,9 @@ class RestPointDistancePlugin(QObject):
 
     def export(self):
         self.end_preview()
-        route, points = (self.route, self.points) if self.points else self.last_saved
+        if self.area_active:
+            self.cancel_area()
+        route, points, areas = (self.route, self.points, self.areas) if self.points else self.last_saved
         default = self.suggested_path(route, text('RestPoints', '休息点布置图'), 'pdf')
         filename, selected = QFileDialog.getSaveFileName(
             self.panel, text('Export A3 sheet', '导出 A3 横版图纸') + f' · {route.name} · {len(points)}', str(default),
@@ -477,7 +778,7 @@ class RestPointDistancePlugin(QObject):
         self.panel.hint.setText(text('Rendering A3 sheet…', '正在绘制 A3 图纸…'))
         self.panel.hint.repaint()
         try:
-            pages = export_sheets(path, self.canvas, route, points)
+            pages = export_sheets(path, self.canvas, route, points, areas)
         except (OSError, ValueError, RuntimeError, QgsCsException) as error:
             self.end_preview()
             QMessageBox.warning(self.panel, text('Export failed', '图纸导出失败'), str(error))
@@ -489,6 +790,8 @@ class RestPointDistancePlugin(QObject):
         self.panel.hint.setToolTip(str(path))
 
     def save(self):
+        if self.area_active:
+            self.cancel_area()
         self.end_preview()
         path = self.suggested_path(self.route, text('Stops', '休息点'), 'gpkg')
         filename, _ = QFileDialog.getSaveFileName(
@@ -499,15 +802,19 @@ class RestPointDistancePlugin(QObject):
             return
         path = Path(filename if filename.lower().endswith('.gpkg') else filename + '.gpkg')
         try:
-            save_package(path, self.route, self.points)
+            save_package(path, self.route, self.points, self.areas)
         except (ValueError, OSError, RuntimeError) as error:
             QMessageBox.warning(self.panel, text('Save failed. Draft retained.', '保存遇到问题，布点已保留'), str(error))
             return
         self.folder = path.parent
         count = len(self.points)
-        self.last_saved = (self.route, self.points)
+        area_count = sum(area is not None for area in self.areas)
+        self.last_saved = (self.route, self.points, clone_areas(self.areas))
         self.refresh.stop()
         self.reset()
         self.list_layers()
-        self.panel.hint.setText(text(f'Saved {count} points and {count - 1} segments.', f'已保存 {count} 个点、{count - 1} 段。可开始下一轮。'))
+        self.panel.hint.setText(text(
+            f'Saved {count} points, {count - 1} segments and {area_count} stay areas. Start the next round.',
+            f'已保存 {count} 个点、{count - 1} 段、{area_count} 个可逗留范围。可开始下一轮。',
+        ))
         self.panel.hint.setToolTip(str(path))
