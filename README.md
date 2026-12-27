@@ -53,7 +53,7 @@ Chainage is the planar distance from the first vertex. Gaps are absolute differe
 
 Run `python build.py` with Python 3.10+ from the repository root. The installable ZIP is written beside the repository. The internal plugin directory retains its original name for upgrades.
 
-Update `metadata.txt`, test the ZIP in QGIS, then commit and push. Push a matching version tag such as `v2.2.0` to trigger [GitHub Actions](.github/workflows/release.yml). It validates the tag, builds the ZIP, and publishes a GitHub Release with `SHA256SUMS.txt`.
+Update `metadata.txt`, test the ZIP in QGIS, then commit and push. Push a matching version tag such as `v2.2.1` to trigger [GitHub Actions](.github/workflows/release.yml). It validates the tag, builds the ZIP, and publishes a GitHub Release with `SHA256SUMS.txt`.
 
 ## License
 

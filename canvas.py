@@ -178,7 +178,7 @@ class Overlays:
             label = self.labels.pop()
             label.hide()
             label.deleteLater()
-        while len(self.area_labels) > len(points):
+        while len(self.area_labels) > max(len(points), len(areas)):
             label = self.area_labels.pop()
             label.hide()
             label.deleteLater()
@@ -195,7 +195,7 @@ class Overlays:
                 continue
             target = self.stay_selected if index == selected else self.stay_fill
             target.addGeometry(area, route.crs)
-            if index == len(self.area_labels):
+            while len(self.area_labels) <= index:
                 self.area_labels.append(self.label('#eef8f4'))
             label = self.area_labels[index]
             measured = area_measure(area, route.crs)
