@@ -34,7 +34,7 @@ Area is calculated in the route layer CRS. Projected routes such as EPSG:4547 re
 
 ## Export a plan
 
-Click **Export sheet** after placing at least one point. Choose PDF or PNG and a new filename. The sheet uses the current interface language and visible map layers, fits the whole route and all outlined areas, and adds numbered stops, outlined stay areas with area labels, grid north, a scale bar, CRS and a spacing table. When any stay area exists, the table gains a **Stay area** column. Hide unrelated layers before exporting. The draft stays editable.
+Click **Export sheet** after placing at least one point. Choose PDF or PNG and a new filename. The sheet uses the current interface language and visible map layers, fits the whole route and all outlined areas, and adds numbered stops, outlined stay areas with area labels, grid north, a scale bar, CRS and a spacing table. When any stay area exists, the table gains a **Stay area** column. Number badges are moved into free space whenever they would cover a stay area or its area label, and a leader line connects the badge back to its exact rest point. Hide unrelated layers before exporting. The draft stays editable.
 
 Each landscape A3 sheet lists up to 22 points. PDF combines pages in one document. PNG writes one 300 dpi image per page (`plan.png`, `plan_02.png`, …). **Export last** uses the most recent GeoPackage save in this session when the draft is empty.
 
@@ -64,7 +64,7 @@ While a saved plan is open, a **Discard changes** button appears below **Save GP
 
 Run `python build.py` with Python 3.10+ from the repository root. The installable ZIP is written beside the repository. The internal plugin directory retains its original name for upgrades.
 
-Update `metadata.txt`, test the ZIP in QGIS, then commit and push. Push a matching version tag such as `v2.3.1` to trigger [GitHub Actions](.github/workflows/release.yml). It validates the tag, builds the ZIP, and publishes a GitHub Release with `SHA256SUMS.txt`.
+Update `metadata.txt`, test the ZIP in QGIS, then commit and push. Push a matching version tag such as `v2.3.2` to trigger [GitHub Actions](.github/workflows/release.yml). It validates the tag, builds the ZIP, and publishes a GitHub Release with `SHA256SUMS.txt`.
 
 ## License
 

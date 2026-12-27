@@ -5,7 +5,7 @@ from pathlib import Path
 
 from qgis.PyQt.QtCore import QMarginsF, QPointF, QRectF, QSize, Qt
 from qgis.PyQt.QtGui import (
-    QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPdfWriter, QPen, QPolygonF,
+    QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPainterPath, QPdfWriter, QPen, QPolygonF,
 )
 from qgis.core import Qgis, QgsMapRendererSequentialJob, QgsMapSettings
 
@@ -61,26 +61,111 @@ def label(painter, rect, value, size=36, color=INK, bold=False, align=LEFT):
     painter.drawText(rect, align, content)
 
 
-def marker_positions(anchors):
+def _circle_hits_rect(center, radius, rect):
+    nearest_x = min(max(center.x(), rect.left()), rect.right())
+    nearest_y = min(max(center.y(), rect.top()), rect.bottom())
+    dx = center.x() - nearest_x
+    dy = center.y() - nearest_y
+    return dx * dx + dy * dy <= radius * radius
+
+
+def _segment_hits_rect(start, end, rect):
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    low, high = 0.0, 1.0
+    for p, q in (
+        (-dx, start.x() - rect.left()), (dx, rect.right() - start.x()),
+        (-dy, start.y() - rect.top()), (dy, rect.bottom() - start.y()),
+    ):
+        if p == 0:
+            if q < 0:
+                return False
+            continue
+        ratio = q / p
+        if p < 0:
+            if ratio > high:
+                return False
+            low = max(low, ratio)
+        else:
+            if ratio < low:
+                return False
+            high = min(high, ratio)
+    return low <= high
+
+
+def _circle_hits_polygons(center, radius, polygons):
+    circle_box = QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2)
+    for ring_points, bbox, path in polygons:
+        if not bbox.intersects(circle_box):
+            continue
+        if path.contains(center):
+            return True
+        if any((point.x() - center.x()) ** 2 + (point.y() - center.y()) ** 2 <= radius * radius for point in ring_points):
+            return True
+        ellipse = QPainterPath()
+        ellipse.addEllipse(center, radius, radius)
+        if path.intersects(ellipse):
+            return True
+    return False
+
+
+def marker_positions(anchors, areas=(), tags=()):
+    marker_radius = 40
+    polygons = []
+    for ring_points in areas:
+        path = QPainterPath()
+        path.addPolygon(QPolygonF(ring_points))
+        path.closeSubpath()
+        bbox = QRectF(path.boundingRect()).adjusted(-marker_radius, -marker_radius, marker_radius, marker_radius)
+        polygons.append((ring_points, bbox, path))
+    tag_rects = [QRectF(box).adjusted(-6, -6, 6, 6) for box in tags]
+    bounds = MAP.adjusted(48, 48, -48, -48)
+    radii = [0] + list(range(80, 1201, 40))
+    angles = [step * math.pi / 12 for step in range(24)]
     used = []
+    positions = []
     for anchor in anchors:
-        best = anchor
-        clearance = -1
-        for radius in (0, 86, 168, 250, 332):
-            for step in range(1 if radius == 0 else 16):
-                angle = step * math.pi / 8
-                candidate = anchor + QPointF(radius * math.cos(angle), radius * math.sin(angle))
-                if not MAP.adjusted(45, 45, -45, -45).contains(candidate):
+        def conflicts(candidate, radius):
+            score = 0
+            if _circle_hits_polygons(candidate, marker_radius + 2, polygons):
+                score += 1000
+            for rect in tag_rects:
+                if _circle_hits_rect(candidate, marker_radius + 4, rect):
+                    score += 1000
+                elif radius > 0 and _segment_hits_rect(anchor, candidate, rect):
+                    score += 100
+            nearest = min((math.hypot(candidate.x() - pos.x(), candidate.y() - pos.y()) for pos in used), default=10000)
+            if nearest < 88:
+                score += 500
+            return score, nearest
+
+        chosen = None
+        fallback = anchor
+        fallback_key = None
+        for radius in radii:
+            candidates = [anchor] if radius == 0 else [
+                anchor + QPointF(radius * math.cos(angle), radius * math.sin(angle)) for angle in angles
+            ]
+            free = []
+            for candidate in candidates:
+                if not bounds.contains(candidate):
                     continue
-                distance = min((math.hypot(pos.x() - candidate.x(), pos.y() - candidate.y()) for pos in used), default=1000)
-                if distance > clearance:
-                    best, clearance = candidate, distance
-                if distance >= 84:
-                    break
-            if clearance >= 84:
+                score, nearest = conflicts(candidate, radius)
+                key = (score, -nearest)
+                if fallback_key is None or key < fallback_key:
+                    fallback_key = key
+                    fallback = candidate
+                if score == 0:
+                    free.append((nearest, candidate))
+            if free:
+                free.sort(key=lambda item: -item[0])
+                chosen = free[0][1]
                 break
-        used.append(best)
-    return used
+        if chosen is None:
+            chosen = fallback
+        used.append(chosen)
+        positions.append(chosen)
+    return positions
 
 
 def draw_area_tag(painter, ring, content):
@@ -104,6 +189,7 @@ def draw_area_tag(painter, ring, content):
     painter.drawRoundedRect(box, 10, 10)
     painter.setPen(QColor('#0b5149'))
     painter.drawText(box, CENTER, content)
+    return box
 
 
 def draw_map(painter, route, points, image, extent, areas=()):
@@ -131,13 +217,14 @@ def draw_map(painter, route, points, image, extent, areas=()):
     for color, width in [('white', 23), (TEAL, 12)]:
         painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawPolyline(path)
+    tag_boxes = []
     for area, points_in_ring in rings:
         measured = area_measure(area, route.crs)
         if measured is None:
             continue
-        draw_area_tag(painter, points_in_ring, format_area(measured[0], measured[1]))
+        tag_boxes.append(draw_area_tag(painter, points_in_ring, format_area(measured[0], measured[1])))
     anchors = [project(route.point(value)) for value in points]
-    positions = marker_positions(anchors)
+    positions = marker_positions(anchors, [ring for _, ring in rings], tag_boxes)
     for anchor, position in zip(anchors, positions):
         if anchor != position:
             painter.setPen(QPen(QColor(INK), 5))
